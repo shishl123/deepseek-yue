@@ -1,0 +1,230 @@
+{
+    "accounts":  [
+                     {
+                         "uid":  "2ca7add6-62a1-434b-8c2f-485e3664a8cc",
+                         "nickname":  "acct-a",
+                         "credits":  350,
+                         "credits_total":  350,
+                         "credits_earliest_expiry":  "2026-12-17T18:43:58+08:00",
+                         "credits_earliest_remaining":  250,
+                         "cooling":  false,
+                         "until":  "0001-01-01T00:00:00Z",
+                         "realm":  "global",
+                         "disabled":  false,
+                         "success_count":  160,
+                         "last_success":  "2026-12-03T22:36:19.731051266+08:00",
+                         "last_err":  "0001-01-01T00:00:00Z",
+                         "token_usage":  {
+                                             "request_count":  163,
+                                             "usage_count":  159,
+                                             "prompt_tokens":  49594368,
+                                             "completion_tokens":  187993,
+                                             "total_tokens":  49782361,
+                                             "last_latency_ms":  3985,
+                                             "last_used_at":  "2026-12-03T22:36:24.7919957+08:00",
+                                             "last_model":  "deepseek-v4.1-flash"
+                                         },
+                         "model_costs":  [
+                                             {
+                                                 "model":  "deepseek-v4.1-flash",
+                                                 "cost_per_1k":  0,
+                                                 "last_seen":  "2026-12-03T22:36:19.731073704+08:00",
+                                                 "samples":  159
+                                             }
+                                         ],
+                         "consecutive_fails":  0,
+                         "degrade_until":  "0001-01-01T00:00:00Z",
+                         "in_flight":  0,
+                         "breaker_fails":  0,
+                         "breaker_until":  "0001-01-01T00:00:00Z"
+                     },
+                     {
+                         "uid":  "548a0cb4-4b37-4fde-832f-a5b35ac461b9",
+                         "nickname":  "acct-b",
+                         "credits":  2130,
+                         "credits_total":  2706,
+                         "credits_earliest_expiry":  "2026-12-31T23:59:59+08:00",
+                         "credits_earliest_remaining":  330,
+                         "cooling":  false,
+                         "until":  "0001-01-01T00:00:00Z",
+                         "realm":  "cn",
+                         "disabled":  false,
+                         "success_count":  1120,
+                         "last_success":  "2026-12-03T23:03:31.221162752+08:00",
+                         "last_err":  "0001-01-01T00:00:00Z",
+                         "checkin_done":  true,
+                         "token_usage":  {
+                                             "request_count":  1128,
+                                             "usage_count":  1113,
+                                             "prompt_tokens":  189933825,
+                                             "completion_tokens":  1191496,
+                                             "total_tokens":  191125321,
+                                             "last_latency_ms":  4626,
+                                             "last_tokens_per_second":  381.18381606152326,
+                                             "last_used_at":  "2026-12-03T23:03:31.2211668+08:00",
+                                             "last_model":  "deepseek-v4.1-flash"
+                                         },
+                         "model_costs":  [
+                                             {
+                                                 "model":  "deepseek-v4.1-flash",
+                                                 "cost_per_1k":  0.001184290049445412,
+                                                 "last_seen":  "2026-12-03T23:03:31.22118191+08:00",
+                                                 "samples":  86
+                                             }
+                                         ],
+                         "consecutive_fails":  0,
+                         "degrade_until":  "0001-01-01T00:00:00Z",
+                         "in_flight":  0,
+                         "breaker_fails":  0,
+                         "breaker_until":  "0001-01-01T00:00:00Z"
+                     },
+                     {
+                         "uid":  "c0e997e2-a7c7-403b-924a-34d631b8a546",
+                         "nickname":  "acct-c",
+                         "credits":  350,
+                         "credits_total":  350,
+                         "credits_earliest_expiry":  "2026-12-17T11:34:07+08:00",
+                         "credits_earliest_remaining":  250,
+                         "cooling":  false,
+                         "until":  "0001-01-01T00:00:00Z",
+                         "realm":  "global",
+                         "disabled":  false,
+                         "success_count":  197,
+                         "last_success":  "2026-12-03T22:48:36.243151112+08:00",
+                         "last_err":  "0001-01-01T00:00:00Z",
+                         "token_usage":  {
+                                             "request_count":  199,
+                                             "usage_count":  197,
+                                             "prompt_tokens":  34518318,
+                                             "completion_tokens":  168305,
+                                             "total_tokens":  34686623,
+                                             "last_latency_ms":  1312,
+                                             "last_tokens_per_second":  143.37888896168909,
+                                             "last_used_at":  "2026-12-03T22:48:36.243156547+08:00",
+                                             "last_model":  "deepseek-v4.1-flash"
+                                         },
+                         "model_costs":  [
+                                             {
+                                                 "model":  "deepseek-v4.1-flash",
+                                                 "cost_per_1k":  0,
+                                                 "last_seen":  "2026-12-03T22:48:36.243179862+08:00",
+                                                 "samples":  197
+                                             }
+                                         ],
+                         "consecutive_fails":  0,
+                         "degrade_until":  "0001-01-01T00:00:00Z",
+                         "in_flight":  0,
+                         "breaker_fails":  0,
+                         "breaker_until":  "0001-01-01T00:00:00Z"
+                     },
+                     {
+                         "uid":  "ea93dc8f-e6d9-47ea-a76f-0e1e67e45120",
+                         "nickname":  "acct-d",
+                         "credits":  350,
+                         "credits_total":  350,
+                         "credits_earliest_expiry":  "0001-01-01T00:00:00Z",
+                         "cooling":  false,
+                         "until":  "0001-01-01T00:00:00Z",
+                         "realm":  "global",
+                         "disabled":  false,
+                         "success_count":  239,
+                         "last_success":  "2026-12-03T23:03:28.663285564+08:00",
+                         "last_err":  "0001-01-01T00:00:00Z",
+                         "token_usage":  {
+                                             "request_count":  241,
+                                             "usage_count":  239,
+                                             "prompt_tokens":  28407648,
+                                             "completion_tokens":  182329,
+                                             "total_tokens":  28589977,
+                                             "last_latency_ms":  7779,
+                                             "last_tokens_per_second":  333.04948629953344,
+                                             "last_used_at":  "2026-12-03T23:03:28.663289161+08:00",
+                                             "last_model":  "deepseek-v4.1-flash"
+                                         },
+                         "model_costs":  [
+                                             {
+                                                 "model":  "deepseek-v4.1-flash",
+                                                 "cost_per_1k":  0,
+                                                 "last_seen":  "2026-12-03T23:03:28.663302396+08:00",
+                                                 "samples":  239
+                                             }
+                                         ],
+                         "consecutive_fails":  0,
+                         "degrade_until":  "0001-01-01T00:00:00Z",
+                         "in_flight":  1,
+                         "breaker_fails":  0,
+                         "breaker_until":  "0001-01-01T00:00:00Z"
+                     },
+                     {
+                         "uid":  "eeb77409-c294-4a1e-a509-e21ccf9f1946",
+                         "nickname":  "acct-e",
+                         "credits":  155,
+                         "credits_total":  160,
+                         "credits_earliest_expiry":  "2026-12-27T06:25:24+08:00",
+                         "credits_earliest_remaining":  25,
+                         "cooling":  false,
+                         "until":  "0001-01-01T00:00:00Z",
+                         "realm":  "global",
+                         "disabled":  false,
+                         "success_count":  229,
+                         "last_success":  "2026-12-03T20:30:15.774144846+08:00",
+                         "last_err":  "0001-01-01T00:00:00Z",
+                         "token_usage":  {
+                                             "request_count":  231,
+                                             "usage_count":  229,
+                                             "prompt_tokens":  49675411,
+                                             "completion_tokens":  218064,
+                                             "total_tokens":  49893475,
+                                             "last_latency_ms":  323,
+                                             "last_used_at":  "2026-12-03T22:31:47.376339116+08:00",
+                                             "last_model":  "deepseek-v4.1-flash"
+                                         },
+                         "model_costs":  [
+                                             {
+                                                 "model":  "deepseek-v4.1-flash",
+                                                 "cost_per_1k":  0,
+                                                 "last_seen":  "2026-12-03T20:30:15.774175563+08:00",
+                                                 "samples":  229
+                                             }
+                                         ],
+                         "consecutive_fails":  0,
+                         "degrade_until":  "0001-01-01T00:00:00Z",
+                         "in_flight":  0,
+                         "breaker_fails":  0,
+                         "breaker_until":  "0001-01-01T00:00:00Z"
+                     }
+                 ],
+    "cooling":  0,
+    "cost_explore":  {
+                         "events_total":  0,
+                         "per_model":  {
+
+                                       }
+                     },
+    "credit_floor":  0,
+    "disabled":  0,
+    "healthy":  5,
+    "in_flight_full":  0,
+    "model_locks":  [
+
+                    ],
+    "realm_totals":  {
+                         "cn":  {
+                                    "cooling":  0,
+                                    "disabled":  0,
+                                    "healthy":  1,
+                                    "in_flight_full":  0,
+                                    "total":  1
+                                },
+                         "global":  {
+                                        "cooling":  0,
+                                        "disabled":  0,
+                                        "healthy":  4,
+                                        "in_flight_full":  0,
+                                        "total":  4
+                                    }
+                     },
+    "redis_mode":  "noop",
+    "sticky_sessions":  3,
+    "total":  5
+}

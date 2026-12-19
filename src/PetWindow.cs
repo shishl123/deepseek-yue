@@ -133,6 +133,13 @@ namespace DshPet
         bool _demoDone;
         readonly StatusClient _client;
 
+        /// <summary>离线快照文件；非空时不发网络请求。</summary>
+        public string FixturePath
+        {
+            get { return _client.FixturePath; }
+            set { _client.FixturePath = value == null ? "" : value; }
+        }
+
         // ---------- 资源 ----------
         readonly Dictionary<string, Bitmap> _sprites = new Dictionary<string, Bitmap>(StringComparer.Ordinal);
         readonly Dictionary<string, Bitmap> _scaled = new Dictionary<string, Bitmap>(StringComparer.Ordinal);
@@ -183,6 +190,7 @@ namespace DshPet
         // ---------- 数据 ----------
         Snapshot _snap;
         long _prevCredits = -1;
+        long _prevCreditsTotal = -1;
         long _runConsumed;
         long _dayConsumed;
         DateTime _dayKey = DateTime.MinValue;
@@ -192,6 +200,20 @@ namespace DshPet
         DateTime _lowWarnAt = DateTime.MinValue;
         DateTime _expiryWarnAt = DateTime.MinValue;
         DateTime _poolWarnAt = DateTime.MinValue;
+
+        // ---------- 模型级限流 ----------
+        readonly Dictionary<string, ModelLock> _seenLocks = new Dictionary<string, ModelLock>(StringComparer.Ordinal);
+        bool _lockSeeded;
+        int _lockCount;
+        bool _lockAll;
+        DateTime _lockFullWarnAt = DateTime.MinValue;
+        DateTime _lockCountWarnAt = DateTime.MinValue;
+        DateTime _lockClearWarnAt = DateTime.MinValue;
+        int _balloonPrio;
+        public bool DemoLockMode;
+        ModelLock _demoLock;
+        int _demoLockStage;
+        DateTime _demoLockAt = DateTime.MinValue;
 
         // ---------- HUD 文本 ----------
         string _v1 = "--", _r1 = "连接中", _l2 = "等待首次同步…", _r2 = "", _l3 = "", _r3 = "";
@@ -475,6 +497,12 @@ namespace DshPet
             _miSound.Click += delegate { _cfg.Sound = _miSound.Checked; _cfg.Save(); };
             _menu.Items.Add(_miSound);
 
+            ToolStripMenuItem miLock = new ToolStripMenuItem("限流提醒");
+            miLock.Checked = _cfg.LockWarn;
+            miLock.CheckOnClick = true;
+            miLock.Click += delegate { _cfg.LockWarn = miLock.Checked; _cfg.Save(); };
+            _menu.Items.Add(miLock);
+
             ToolStripMenuItem miSize = new ToolStripMenuItem("大小");
             string[] names = new string[] { "小", "标准", "大", "特大" };
             double[] zooms = new double[] { 0.7, 1.0, 1.3, 1.6 };
@@ -731,6 +759,7 @@ namespace DshPet
             }
 
             if (DateTime.Now >= _nextPollDue) StartPoll();
+            if (DemoLockMode) StepLockDemo();
 
             if (_cfg.TopMost && (_frame % 45) == 0 && IsHandleCreated)
             {
@@ -1029,8 +1058,12 @@ namespace DshPet
 
             bool first = _prevCredits < 0;
             long prev = _prevCredits;
+            long prevTotal = _prevCreditsTotal;
             _prevCredits = sn.CreditsSum;
+            _prevCreditsTotal = sn.CreditsTotalSum;
             _snap = sn;
+            // 演示锁要跨轮存活：每轮快照重新注入，避免被下一次轮询误判为「解锁」
+            if (DemoLockMode && _demoLock != null && _demoLockStage == 2) _snap.Locks.Add(_demoLock);
             _lastUpdate = now;
             _lastDelta = 0;
 
@@ -1045,10 +1078,19 @@ namespace DshPet
             else if (prev > sn.CreditsSum)
             {
                 long delta = prev - sn.CreditsSum;
-                _runConsumed += delta;
-                _dayConsumed += delta;
-                RaiseConsume(delta, now);
-                Log(now, sn, delta, "consume");
+                if (DayLedger.IsSync(prevTotal, sn.CreditsTotalSum))
+                {
+                    // 余额被刷新 / 包列表变了：这是校正，不是消费。不计入今日、不弹消耗动画。
+                    SetState("idle", 0);
+                    Log(now, sn, delta, DayLedger.NoteSync);
+                }
+                else
+                {
+                    _runConsumed += delta;
+                    _dayConsumed += delta;
+                    RaiseConsume(delta, now);
+                    Log(now, sn, delta, DayLedger.NoteConsume);
+                }
             }
             else if (prev < sn.CreditsSum)
             {
@@ -1072,6 +1114,7 @@ namespace DshPet
             _history.Add(new KeyValuePair<DateTime, long>(now, sn.CreditsSum));
             while (_history.Count > 0 && (now - _history[0].Key).TotalMinutes > 60) _history.RemoveAt(0);
 
+            CheckLocks(now);
             UpdateHudText();
             CheckWarnings(now);
             Render();
@@ -1112,15 +1155,7 @@ namespace DshPet
             {
                 string file = Path.Combine(_cfg.BaseDir, "logs", "balance-" + DateTime.Now.ToString("yyyyMMdd") + ".csv");
                 if (!File.Exists(file)) return;
-                string[] lines = File.ReadAllLines(file);
-                foreach (string line in lines)
-                {
-                    if (string.IsNullOrEmpty(line) || line.StartsWith("time")) continue;
-                    string[] parts = line.Split(',');
-                    if (parts.Length < 9) continue;
-                    long d;
-                    if (long.TryParse(parts[7], out d) && d > 0) _dayConsumed += d;
-                }
+                _dayConsumed = DayLedger.SumConsumed(File.ReadAllLines(file));
             }
             catch { }
         }
@@ -1180,10 +1215,18 @@ namespace DshPet
             else _r1 = "稳定";
 
             string delta = _lastDelta > 0 ? ("-" + Num(_lastDelta)) : "0";
-            string total = _dayConsumed > 0 ? ("-" + Num(_dayConsumed)) : "0";
+            // 今日消耗优先取服务端 daily_budget.used（整天口径，跨日自动归零）；
+            // 没有该字段时才退回本地累加（只能统计启动之后的量）
+            long todayTotal = _snap.DailyDay.Length > 0 ? (long)Math.Round(_snap.DailyUsed) : _dayConsumed;
+            string total = todayTotal > 0 ? ("-" + Num(todayTotal)) : "0";
             _l2 = "本轮 " + delta + " · 今日 " + total;
 
-            if (_snap.ExpiringRemain > 0)
+            if (_cfg.LockShowInHud && _lockCount > 0)
+            {
+                ModelLock e = _snap.EarliestLock();
+                _l3 = "锁 " + _lockCount.ToString() + " · " + (e == null ? "未定" : e.UntilText() + " 解");
+            }
+            else if (_snap.ExpiringRemain > 0)
                 _l3 = _cfg.ExpiryWarnDays.ToString() + "天到期 " + Num(_snap.ExpiringRemain);
             else
                 _l3 = _cfg.ExpiryWarnDays.ToString() + "天内无到期";
@@ -1233,11 +1276,19 @@ namespace DshPet
 
         void ShowBalloon(string text, Color color, double seconds)
         {
+            ShowBalloon(text, color, seconds, 20);
+        }
+
+        /// <summary>prio 越大越重要；高优先级气泡未过期时，低优先级直接丢弃。</summary>
+        void ShowBalloon(string text, Color color, double seconds, int prio)
+        {
             if (string.IsNullOrEmpty(text)) return;
+            if (DateTime.Now < _balloonUntil && prio < _balloonPrio) return;
             _balloon = text;
             _balloonColor = color;
             _balloonUntil = DateTime.Now.AddSeconds(seconds);
             _balloonAt = DateTime.Now;
+            _balloonPrio = prio;
         }
 
         void Log(DateTime now, Snapshot s, long delta, string note)
@@ -1248,8 +1299,21 @@ namespace DshPet
                 Directory.CreateDirectory(dir);
                 string file = Path.Combine(dir, "balance-" + now.ToString("yyyyMMdd") + ".csv");
                 bool create = !File.Exists(file);
+                bool modern = true;
+                if (!create)
+                {
+                    try
+                    {
+                        using (StreamReader sr = new StreamReader(file, Encoding.UTF8, true))
+                        {
+                            string head = sr.ReadLine();
+                            modern = head != null && head.IndexOf("model_locks", StringComparison.Ordinal) >= 0;
+                        }
+                    }
+                    catch { modern = false; }
+                }
                 StringBuilder sb = new StringBuilder();
-                if (create) sb.Append("time,credits_sum,credits_total,healthy,total,cooling,disabled,delta,expiring,note\r\n");
+                if (create) sb.Append("time,credits_sum,credits_total,healthy,total,cooling,disabled,delta,expiring,locked_accounts,model_locks,note\r\n");
                 sb.Append(now.ToString("yyyy-MM-dd HH:mm:ss")).Append(',')
                   .Append(s.CreditsSum).Append(',')
                   .Append(s.CreditsTotalSum).Append(',')
@@ -1258,11 +1322,206 @@ namespace DshPet
                   .Append(s.Cooling).Append(',')
                   .Append(s.Disabled).Append(',')
                   .Append(delta).Append(',')
-                  .Append(s.ExpiringRemain).Append(',')
-                  .Append(note).Append("\r\n");
+                  .Append(s.ExpiringRemain).Append(',');
+                if (modern)
+                {
+                    sb.Append(s.LockedAccounts).Append(',')
+                      .Append(Csv(LockDigest(s))).Append(',');
+                }
+                sb.Append(note).Append("\r\n");
                 File.AppendAllText(file, sb.ToString(), create ? new UTF8Encoding(true) : new UTF8Encoding(false));
             }
             catch { }
+        }
+
+        // ================= 模型级限流 =================
+
+        static string Csv(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.IndexOfAny(new char[] { ',', '"', '\r', '\n' }) < 0) return s;
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+
+        /// <summary>CSV 里的一列摘要：模型@域:剩余，最多三条。</summary>
+        string LockDigest(Snapshot s)
+        {
+            StringBuilder sb = new StringBuilder();
+            int n = 0;
+            foreach (ModelLock l in s.Locks)
+            {
+                if (n >= 3) { sb.Append(";+").Append(s.Locks.Count - 3); break; }
+                if (n > 0) sb.Append(';');
+                sb.Append(l.Model);
+                if (l.Realm.Length > 0) sb.Append('@').Append(l.Realm);
+                sb.Append(':').Append(l.RemainText());
+                n++;
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>把本轮锁集合与上一轮做差集：新增/消失才报，延续的静默。</summary>
+        void CheckLocks(DateTime now)
+        {
+            Snapshot sn = _snap;
+            if (sn == null || !sn.Ok) return;
+
+            ModelLock full = sn.FullyLockedModel();
+            _lockAll = full != null;
+
+            Dictionary<string, ModelLock> cur = new Dictionary<string, ModelLock>(StringComparer.Ordinal);
+            foreach (ModelLock l in sn.Locks) cur[l.Key] = l;
+            _lockCount = cur.Count;
+
+            if (!_lockSeeded)
+            {
+                _seenLocks.Clear();
+                foreach (KeyValuePair<string, ModelLock> kv in cur) _seenLocks[kv.Key] = kv.Value;
+                _lockSeeded = true;
+                Dbg.W("lock seed count=" + _lockCount + " all=" + _lockAll + " field=" + sn.HasLockField);
+                if (_lockAll && _cfg.LockWarn && full != null)
+                {
+                    _lockFullWarnAt = now;
+                    SetState("error", 4);
+                    ShowBalloon(full.Model + " 全池锁死了，等到 " + full.UntilText() + " 吧…", CRed, 8, 90);
+                    if (_cfg.LockSound) PlaySfx("consume");
+                }
+                return;
+            }
+
+            List<ModelLock> added = new List<ModelLock>();
+            List<ModelLock> removed = new List<ModelLock>();
+            foreach (KeyValuePair<string, ModelLock> kv in cur)
+                if (!_seenLocks.ContainsKey(kv.Key)) added.Add(kv.Value);
+            foreach (KeyValuePair<string, ModelLock> kv in _seenLocks)
+                if (!cur.ContainsKey(kv.Key)) removed.Add(kv.Value);
+
+            _seenLocks.Clear();
+            foreach (KeyValuePair<string, ModelLock> kv in cur) _seenLocks[kv.Key] = kv.Value;
+
+            if (added.Count == 0 && removed.Count == 0) return;
+
+            Dbg.W("lock diff added=" + added.Count + " removed=" + removed.Count + " total=" + _lockCount);
+            if (added.Count > 0) LogLocks(now, added, "added");
+            if (removed.Count > 0) LogLocks(now, removed, "removed");
+
+            if (!_cfg.LockWarn) return;
+
+            if (_lockAll && full != null && (now - _lockFullWarnAt).TotalSeconds >= _cfg.LockCooldownSeconds)
+            {
+                _lockFullWarnAt = now;
+                SetState("error", 4);
+                ShowBalloon(full.Model + " 全池锁死了，等到 " + full.UntilText() + " 吧…", CRed, 8, 90);
+                if (_cfg.LockSound) PlaySfx("consume");
+                return;
+            }
+
+            if (added.Count > 0)
+            {
+                SetState("error", 2.6);
+                _lockCountWarnAt = now;
+                string servable = sn.ServableText(added[0]);
+                if (added.Count == 1)
+                {
+                    ModelLock a = added[0];
+                    string who = string.IsNullOrEmpty(a.Nickname) ? "有号" : a.Nickname;
+                    ShowBalloon(who + " 的 " + a.Model + " 被限流了，" + a.UntilText() + " 才解" + servable, CYellow, 8, 70);
+                }
+                else
+                {
+                    ModelLock e = added[0];
+                    foreach (ModelLock a in added)
+                        if (a.HasUntil && (!e.HasUntil || a.Until < e.Until)) e = a;
+                    ShowBalloon(added.Count.ToString() + " 个号被锁在 " + e.Model + " 上，最早 " + e.UntilText() + " 解" + servable, CYellow, 8, 70);
+                }
+                if (_cfg.LockSound) PlaySfx("click");
+                return;
+            }
+
+            if (_lockCount >= 2 && _lockCount >= _cfg.LockWarnMinAccounts
+                && (now - _lockCountWarnAt).TotalSeconds >= _cfg.LockCooldownSeconds)
+            {
+                _lockCountWarnAt = now;
+                ModelLock e = sn.EarliestLock();
+                ShowBalloon("有 " + _lockCount.ToString() + " 个号被限流，" + (e == null ? "未定" : e.UntilText() + " 最早解"), CYellow, 6, 60);
+                return;
+            }
+
+            if (removed.Count > 0 && (now - _lockClearWarnAt).TotalSeconds >= 30)
+            {
+                _lockClearWarnAt = now;
+                SetState("sing", 2.2);
+                ShowBalloon(removed[0].Model + " 解锁啦，又能出票了", CGreen, 5, 55);
+            }
+        }
+
+        void LogLocks(DateTime now, List<ModelLock> locks, string ev)
+        {
+            try
+            {
+                string dir = Path.Combine(_cfg.BaseDir, "logs");
+                Directory.CreateDirectory(dir);
+                string file = Path.Combine(dir, "locks-" + now.ToString("yyyyMMdd") + ".csv");
+                bool create = !File.Exists(file);
+                StringBuilder sb = new StringBuilder();
+                if (create) sb.Append("time,event,uid,nickname,realm,model,until,reset_at,reason\r\n");
+                foreach (ModelLock l in locks)
+                {
+                    sb.Append(now.ToString("yyyy-MM-dd HH:mm:ss")).Append(',')
+                      .Append(ev).Append(',')
+                      .Append(Csv(l.Uid)).Append(',')
+                      .Append(Csv(l.Nickname)).Append(',')
+                      .Append(Csv(l.Realm)).Append(',')
+                      .Append(Csv(l.Model)).Append(',')
+                      .Append(Csv(l.UntilIso())).Append(',')
+                      .Append(Csv(l.ResetAt == DateTime.MinValue ? "" : l.ResetAt.ToLocalTime().ToString("yyyy-MM-ddTHH:mm:sszzz", CultureInfo.InvariantCulture))).Append(',')
+                      .Append(Csv(l.Reason)).Append("\r\n");
+                }
+                File.AppendAllText(file, sb.ToString(), create ? new UTF8Encoding(true) : new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        /// <summary>--demo-lock：6 秒后加一把假锁，再过 9 秒放掉，走完整 added/removed 链路。</summary>
+        void StepLockDemo()
+        {
+            if (_snap == null || !_snap.Ok) return;
+            DateTime now = DateTime.Now;
+            if (_demoLockStage == 0)
+            {
+                _demoLockStage = 1;
+                _demoLockAt = now.AddSeconds(6);
+                return;
+            }
+            if (_demoLockStage == 1 && now >= _demoLockAt)
+            {
+                _demoLockStage = 2;
+                ModelLock l = new ModelLock();
+                l.Uid = "demo-pet";
+                l.Nickname = "演示号";
+                l.Realm = "global";
+                l.Model = "deepseek-v4.1-flash";
+                l.Kind = "rate_limit";
+                l.Reason = "demo: 6004 model rate limit";
+                l.Until = now.AddMinutes(28);
+                l.UntilRaw = l.UntilIso();
+                _demoLock = l;
+                _snap.Locks.Add(l);
+                CheckLocks(now);
+                UpdateHudText();
+                Render();
+                return;
+            }
+            if (_demoLockStage == 2 && now >= _demoLockAt.AddSeconds(9))
+            {
+                _demoLockStage = 3;
+                for (int i = _snap.Locks.Count - 1; i >= 0; i--)
+                    if (_snap.Locks[i].Uid == "demo-pet") _snap.Locks.RemoveAt(i);
+                _demoLock = null;
+                CheckLocks(now);
+                UpdateHudText();
+                Render();
+            }
         }
 
         // ================= 绘制 =================
@@ -1511,6 +1770,7 @@ namespace DshPet
             bool flashing = fl >= 0 && fl < 760;
             return _cfg.Theme + "|" + _w + "x" + _h + "|" + _shown.ToString("0") + "|" + _v1
                  + "|" + _l2 + "|" + _l3 + "|" + _r1 + "|" + _r3 + "|" + _low.ToString() + "|" + _alt
+                 + "|" + _lockCount.ToString() + (_lockAll ? "A" : "a")
                  + "|" + ElapsedText() + "|" + (flashing ? ((int)fl).ToString() : "-")
                  + "|" + (_snap == null ? "n" : (_snap.Ok ? "o" : "e"));
         }
@@ -1596,7 +1856,7 @@ namespace DshPet
             using (SolidBrush bDim = new SolidBrush(s.Dim))
             using (SolidBrush bBad = new SolidBrush(s.Bad))
             using (SolidBrush bWarn = new SolidBrush(s.Warn))
-            using (SolidBrush bValue = new SolidBrush(_low ? s.Warn : s.Value))
+            using (SolidBrush bValue = new SolidBrush(_low ? s.Warn : (_lockAll ? s.Bad : s.Value)))
             using (SolidBrush bDot = new SolidBrush(_snap == null ? s.Dim : (_snap.Ok ? s.Good : s.Bad)))
             {
                 float y1 = rc.Top + (int)Math.Round(3 * d);
@@ -1618,7 +1878,7 @@ namespace DshPet
                 DrawLabel(g, ElapsedText(), _fSmall, bDim, xr, y2 + (int)Math.Round(1 * d), s, SFRight);
 
                 float y3 = rc.Top + (int)Math.Round(52 * d);
-                DrawLabel(g, _l3, _fLine, (_snap != null && _snap.ExpiringRemain > 0) ? bWarn : bDim, x0, y3, s);
+                DrawLabel(g, _l3, _fLine, ((_snap != null && _snap.ExpiringRemain > 0) || (_cfg.LockShowInHud && _lockCount > 0)) ? bWarn : bDim, x0, y3, s);
                 DrawLabel(g, _r3, _fSmall, bDot, xr, y3 + (int)Math.Round(1 * d), s, SFRight);
 
             }

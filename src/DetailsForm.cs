@@ -40,9 +40,9 @@ namespace DshPet
             head.Padding = new Padding(10, 0, 0, 0);
             head.Font = new Font(fontName, 10f);
             head.Text = string.Format(
-                "余额合计 {0}    累计发放 {1}    健康 {2}/{3}    冷却 {4}   禁用 {5}    {6} 天内到期 {7}    更新于 {8:HH:mm:ss}",
+                "余额合计 {0}    累计发放 {1}    健康 {2}/{3}    冷却 {4}   禁用 {5}    限流 {6}    {7} 天内到期 {8}    更新于 {9:HH:mm:ss}",
                 N(snap.CreditsSum), N(snap.CreditsTotalSum), snap.Healthy, snap.Total, snap.Cooling, snap.Disabled,
-                cfg.ExpiryWarnDays, N(snap.ExpiringRemain), snap.At);
+                snap.LockedAccounts, cfg.ExpiryWarnDays, N(snap.ExpiringRemain), snap.At);
             root.Controls.Add(head, 0, 0);
 
             DataGridView grid = new DataGridView();
@@ -69,15 +69,30 @@ namespace DshPet
             grid.Columns.Add(Col("earliest", "最早到期", 140));
             grid.Columns.Add(Col("remain", "该批剩余", 80));
             grid.Columns.Add(Col("state", "状态", 70));
+            grid.Columns.Add(Col("locks", "限流模型", 180));
             grid.Columns.Add(Col("tokens", "累计 token", 70));
             grid.Columns.Add(Col("requests", "请求数", 55));
             grid.Columns.Add(Col("disabledAt", "禁用时间", 120));
             grid.Columns.Add(Col("reason", "禁用/异常原因", 380));
 
             grid.Rows.Clear();
+            DateTime now = DateTime.Now;
             foreach (AccountInfo a in snap.Accounts)
             {
-                string state = a.Disabled ? "禁用" : (a.Cooling ? "冷却" : "正常");
+                string state;
+                if (a.Disabled) state = "禁用";
+                else if (a.BreakerUntil != DateTime.MinValue && a.BreakerUntil > now) state = "熔断";
+                else if (a.Cooling) state = "冷却";
+                else if (a.Locks.Count > 0) state = "限流";
+                else state = "正常";
+
+                string locks = "";
+                foreach (ModelLock l in a.Locks)
+                {
+                    if (locks.Length > 0) locks += "、";
+                    locks += l.Model + "(" + l.RemainText() + ")";
+                }
+
                 string expiry = "";
                 try
                 {
@@ -96,8 +111,9 @@ namespace DshPet
                 catch { }
 
                 int idx = grid.Rows.Add(
-                    a.Nickname, a.Uid, N(a.Credits), N(a.CreditsTotal), "cn", expiry, N(a.EarliestRemaining),
-                    state, N(a.Tokens), N(a.Requests), disabledAt, ShortReason(a.DisabledReason));
+                    a.Nickname, a.Uid, N(a.Credits), N(a.CreditsTotal), a.Realm.Length > 0 ? a.Realm : "cn",
+                    expiry, N(a.EarliestRemaining),
+                    state, locks, N(a.Tokens), N(a.Requests), disabledAt, ShortReason(a.DisabledReason));
 
                 if (a.DisabledReason.Length > 0)
                 {
@@ -106,6 +122,8 @@ namespace DshPet
                 }
                 else if (a.Credits <= 0)
                     grid.Rows[idx].DefaultCellStyle.ForeColor = Color.FromArgb(190, 60, 60);
+                else if (state == "限流")
+                    grid.Rows[idx].DefaultCellStyle.ForeColor = Color.FromArgb(196, 122, 20);
                 else if (state != "正常")
                     grid.Rows[idx].DefaultCellStyle.ForeColor = Color.FromArgb(170, 130, 20);
             }

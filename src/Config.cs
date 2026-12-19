@@ -24,6 +24,13 @@ namespace DshPet
         public string Theme = "soft";
         public string CountMode = "available";
 
+        // ---------- 模型级限流提醒 ----------
+        public bool LockWarn = true;
+        public int LockWarnMinAccounts = 1;
+        public int LockCooldownSeconds = 300;
+        public bool LockShowInHud = true;
+        public bool LockSound = false;
+
         public string BaseDir;
         public string FilePath;
 
@@ -55,6 +62,11 @@ namespace DshPet
                         c.TimeoutSeconds = (int)Json.Long(d, "timeoutSeconds", c.TimeoutSeconds);
                         c.Theme = Json.Str(d, "theme", c.Theme);
                         c.CountMode = Json.Str(d, "countMode", c.CountMode);
+                        c.LockWarn = Json.Bool(d, "lockWarn", c.LockWarn);
+                        c.LockWarnMinAccounts = (int)Json.Long(d, "lockWarnMinAccounts", c.LockWarnMinAccounts);
+                        c.LockCooldownSeconds = (int)Json.Long(d, "lockCooldownSeconds", c.LockCooldownSeconds);
+                        c.LockShowInHud = Json.Bool(d, "lockShowInHud", c.LockShowInHud);
+                        c.LockSound = Json.Bool(d, "lockSound", c.LockSound);
                     }
                 }
             }
@@ -67,6 +79,9 @@ namespace DshPet
             if (c.Zoom < 0.5) c.Zoom = 0.5;
             if (c.Zoom > 2.0) c.Zoom = 2.0;
             if (c.TimeoutSeconds < 3) c.TimeoutSeconds = 3;
+            if (c.LockWarnMinAccounts < 1) c.LockWarnMinAccounts = 1;
+            if (c.LockCooldownSeconds < 30) c.LockCooldownSeconds = 30;
+            if (c.LockCooldownSeconds > 86400) c.LockCooldownSeconds = 86400;
             return c;
         }
 
@@ -90,7 +105,12 @@ namespace DshPet
                 sb.Append("  \"y\": ").Append(Y).Append(",\r\n");
                 sb.Append("  \"timeoutSeconds\": ").Append(TimeoutSeconds).Append(",\r\n");
                 sb.Append("  \"theme\": \"").Append(Json.Esc(Theme)).Append("\",\r\n");
-                sb.Append("  \"countMode\": \"").Append(Json.Esc(CountMode)).Append("\"\r\n");
+                sb.Append("  \"countMode\": \"").Append(Json.Esc(CountMode)).Append("\",\r\n");
+                sb.Append("  \"lockWarn\": ").Append(LockWarn ? "true" : "false").Append(",\r\n");
+                sb.Append("  \"lockWarnMinAccounts\": ").Append(LockWarnMinAccounts).Append(",\r\n");
+                sb.Append("  \"lockCooldownSeconds\": ").Append(LockCooldownSeconds).Append(",\r\n");
+                sb.Append("  \"lockShowInHud\": ").Append(LockShowInHud ? "true" : "false").Append(",\r\n");
+                sb.Append("  \"lockSound\": ").Append(LockSound ? "true" : "false").Append("\r\n");
                 sb.Append("}\r\n");
                 File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
             }

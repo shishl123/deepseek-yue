@@ -1,4 +1,4 @@
-﻿{
+{
     "apiUrl":  "http://your-host/status",
     "token":  "YOUR_TOKEN",
     "pollSeconds":  30,
@@ -13,5 +13,10 @@
     "y":  -2147483648,
     "timeoutSeconds":  10,
     "theme":  "soft",
-    "countMode":  "available"
+    "countMode":  "available",
+    "lockWarn":  true,
+    "lockWarnMinAccounts":  1,
+    "lockCooldownSeconds":  300,
+    "lockShowInHud":  true,
+    "lockSound":  false
 }

@@ -81,6 +81,11 @@
 | `expiryWarnDays` | 临期提醒天数 |
 | `theme` | `soft` / `night` / `minimal` |
 | `countMode` | `available`（主数字=可用号）/ `all`（主数字=全部号），另一个数字始终显示在右上角 |
+| `lockWarn` | 模型级限流提醒总开关，默认 `true`，右键「限流提醒」同款 |
+| `lockWarnMinAccounts` | 几个号被限流才做汇总提醒，默认 `1` |
+| `lockCooldownSeconds` | 全池锁死 / 汇总提醒的节流窗口，默认 `300` |
+| `lockShowInHud` | HUD 第三行是否让位给锁信息，默认 `true` |
+| `lockSound` | 锁事件是否出声，默认 `false` |
 | `x` / `y` | 窗口位置，删掉两行即回右下角 |
 
 接口返回结构需要包含：
@@ -100,11 +105,64 @@
       "credits_earliest_remaining": 1600,
       "credits_expiry_buckets": [{ "date": "2026-11-25", "expires_at": "…", "remain": 1600 }],
       "cooling": false, "disabled": false,
-      "token_usage": { "total_tokens": 18986, "request_count": 6 }
+      "token_usage": { "total_tokens": 18986, "request_count": 6 },
+      "rate_limited_models": [
+        { "model": "deepseek-v4.1-flash", "kind": "rate_limit",
+          "until": "2026-12-04T00:31:47+08:00", "reset_at": "2026-12-04T11:17:10+08:00",
+          "reason": "6004 model rate limit" }
+      ]
     }
+  ],
+  "model_locks": [
+    { "model": "deepseek-v4.1-flash", "realm": "global", "total": 4, "servable": 2,
+      "locked": 2, "state": "partial",
+      "unlock_at": "2026-12-04T00:31:47+08:00", "fully_unlock_at": "2026-12-04T00:36:24+08:00",
+      "reason": "6004 model rate limit" }
   ]
 }
 ```
+
+`rate_limited_models` / `model_locks` 是**可选的**：老实例没有这两个键时，限流提醒整体静默，其余功能不受影响。
+
+## 模型级限流提醒
+
+账号「没坏、没冷却」，但某个模型被上游 6004 限流时，之前桌宠什么都看不出来。现在补上了：
+
+| 事件 | 表现 |
+| --- | --- |
+| 出现新锁 | 黄气泡「{昵称} 的 {模型} 被限流了，{HH:mm} 才解，还能用 2/4 个号出票」+ 哭脸 2.6 秒 |
+| 全池锁死（`servable == 0` / `state=full`） | 红气泡「{模型} 全池锁死了，等到 {HH:mm} 吧…」+ 抖动 + 长驻 8 秒 |
+| 锁解开 | 绿气泡「{模型} 解锁啦，又能出票了」+ 唱歌 2.2 秒 |
+| 多号被锁（≥`lockWarnMinAccounts`） | 每 `lockCooldownSeconds` 最多一次汇总提醒 |
+
+锁集合是**快照**，内部按 `uid|域|模型` 做差集：只报「新增 / 消失」，延续中的锁保持静默，不会每 30 秒刷屏。进程启动时把现有锁记为已知、不补报（例外：一开机就全池锁死会报一次）。
+
+- **HUD**：有锁时第三行变成 `锁 2 · 12-04 00:31 解`；全池锁死时主数字转红
+- **明细窗口**：状态列扩成 `禁用 / 熔断 / 冷却 / 限流 / 正常`，新增「限流模型」列（`deepseek-v4.1-flash(1.4小时)`），表头多一个「限流 N」
+- **日志**：`logs/balance-*.csv` 末尾追加 `locked_accounts,model_locks` 两列（旧文件沿用旧 10 列格式，不会错位）；`logs/locks-*.csv` 单记事件
+
+```
+time,event,uid,nickname,realm,model,until,reset_at,reason
+2026-12-03 23:10:48,added,demo-pet,演示号,global,deepseek-v4.1-flash,2026-12-03T23:38:48+08:00,,demo: 6004 model rate limit
+```
+
+### 离线演练
+
+不连网、不碰线上池，用 `fixtures/` 里的脱敏快照回放（字段与真实 `/status` 一致，账号昵称已替换为 `acct-a`…`acct-e`）：
+
+```bat
+:: 1 个（或 2 个）号被限流在 deepseek-v4.1-flash
+DeepSeekPet.exe --fixture fixtures\status-locked.json
+
+:: 再叠一把 6 秒后出现、9 秒后消失的演示锁，走完 added / removed
+DeepSeekPet.exe --fixture fixtures\status-locked.json --demo-lock
+
+:: 全池锁死的红色告警
+DeepSeekPet.exe --fixture fixtures\status-full.json
+```
+
+也可以直接双击 `离线演练.bat`。演练前先退出正在跑的桌宠（全局互斥量，同时只能一个实例）；把 `pollSeconds` 调成 5 更容易看到事件切换。
+
 
 ## 交互
 
@@ -137,9 +195,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ├─ config.example.json      配置模板
 ├─ src/
 │  ├─ Program.cs            入口、单实例、崩溃日志
-│  ├─ PetWindow.cs          分层窗口、绘制、动画、状态机、菜单
+│  ├─ PetWindow.cs          分层窗口、绘制、动画、状态机、菜单、限流事件
 │  ├─ LayeredSurface.cs     DIB + UpdateLayeredWindow 逐像素 alpha
-│  ├─ StatusClient.cs       HTTP 拉取 + 快照解析
+│  ├─ StatusClient.cs       HTTP 拉取 + 快照解析（含 model_locks / rate_limited_models）
+│  ├─ ModelLock.cs          模型级限流锁结构、时间解析、剩余时间文本
+│  ├─ DayLedger.cs          今日消耗账本（校正不算消耗）
 │  ├─ Json.cs               零依赖迷你 JSON 解析器
 │  ├─ Config.cs             配置读写
 │  ├─ DetailsForm.cs        账号明细表
@@ -150,9 +210,12 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 │  ├─ whale/                正/侧/背面大图
 │  ├─ sfx/                  提示音
 │  └─ icon.ico, icon.png
+├─ fixtures/                离线演练快照：status-locked / status-clear / status-full
+├─ tests/                   DayLedgerTest.cs + 样例日志（自测用）
 ├─ build.ps1
-├─ 启动桌宠.vbs  调试启动.bat
+├─ 启动桌宠.vbs  调试启动.bat  离线演练.bat
 ├─ 安装开机自启.vbs  卸载开机自启.vbs
+├─ LICENSE
 └─ docs/                    截图
 ```
 
@@ -186,3 +249,15 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 - `本轮`：上一次同步比这一次多了多少（30 秒粒度）
 - `今日`：**当天 00:00 起**的消耗合计，程序重启后会从 `logs/balance-<今天>.csv` 里重新累加，跨天自动归零
+
+**校正不算消耗**（`src/DayLedger.cs`）：服务端 `/status` 没有 `daily_budget` 字段，今日只能本地累计。
+但 `credits_sum` 下降不全是消费——手动「余额刷新」、积分包过期/回收会让 `credits_sum` 和 `credits_total`
+同时变，这是校正。判定规则：
+
+- 下降且 `credits_total` 未变 → `consume`，计入 `本轮 / 今日`
+- 下降且 `credits_total` 变了 → `sync`，只写日志，不计入、不弹消耗动画
+- 上升 → `recharge`，不计入消耗
+
+`LoadDayConsumed()` 只累加 `note=consume` 且 `credits_total` 相比上一行没变的行，所以旧版本写下的
+校正行（如 2026-12-18 23:13:57 的 `849 consume`）重启后也会被跳过，历史 CSV 不用改。
+自测：`tests\DayLedgerTest.cs`（`csc /target:exe tests\DayLedgerTest.cs src\DayLedger.cs`）。

@@ -56,10 +56,15 @@ namespace DshPet
                 cfg.Save();
 
                 PetWindow w = new PetWindow(cfg);
-                foreach (string a in args)
+                for (int i = 0; i < args.Length; i++)
                 {
+                    string a = args[i];
                     if (a == "--demo" || a == "-demo") w.DemoMode = true;
+                    else if (a == "--demo-lock") w.DemoLockMode = true;
+                    else if (a == "--fixture" && i + 1 < args.Length) w.FixturePath = args[++i];
+                    else if (a.StartsWith("--fixture=", StringComparison.Ordinal)) w.FixturePath = a.Substring(10);
                 }
+                if (!string.IsNullOrEmpty(w.FixturePath)) Life("fixture mode: " + w.FixturePath);
                 w.FormClosed += delegate { Life("FormClosed"); };
                 Life("run window");
                 Application.Run(w);

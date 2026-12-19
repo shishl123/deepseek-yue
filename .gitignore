@@ -1,8 +1,12 @@
 # 运行时生成
 logs/
-config.json
+config*.json
+!config.example.json
 
-# 构建中间产物
+# 本地备份 / 编译中间产物
+*.prev.exe
+*.before-*.exe
+tests/*.exe
 bin/
 obj/
 *.pdb
