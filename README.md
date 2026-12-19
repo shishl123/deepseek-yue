@@ -1,12 +1,33 @@
-# DeepSeek 池余额桌宠 · DeepSeekPet
+# WorkBuddy2API 积分桌宠 · DeepSeekPet
 
-一个 Windows 桌面悬浮宠物：用 [mdd111/deepseek-dafeiyu-pet](https://github.com/mdd111/deepseek-dafeiyu-pet) 的 sprites 形象，实时盯着 DeepSeek 池里 40 个账号的积分余额，**余额一掉就提醒你**。
+一个 Windows 桌面悬浮宠物：用 [mdd111/deepseek-dafeiyu-pet](https://github.com/mdd111/deepseek-dafeiyu-pet) 的 sprites 形象，盯住 **WorkBuddy2API** 账号池里每个 WorkBuddy 账号的**积分（credits）**——积分一掉就提醒你。
+
+> **本桌宠适配的是 [WorkBuddy2API](https://github.com/linguo2625469/workbuddy2api-panel) 的积分体系。**
+> 它不读取 DeepSeek 官方账单，也不查询任何 DeepSeek 账户余额；「余额」二字只是界面上的俗称，所有数字都来自 WorkBuddy2API 实例的状态接口（账号池的 `credits` 积分账本）。
 
 单文件 exe，.NET Framework 4.8，无需 Python / Electron / 运行库。
 
 <p align="center">
   <img src="docs/preview.png" width="380" alt="桌宠预览">
 </p>
+
+## 适配的积分体系：WorkBuddy2API
+
+WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号池，对外提供 OpenAI 兼容接口；每个账号有自己的**积分**账本（当前积分、累计发放、分批到期、冷却/禁用、模型级限流）。桌宠就是这套积分账本的可视化看板，数据只走 WorkBuddy2API 的 HTTP 接口。
+
+| WorkBuddy2API 字段（`/status`） | 含义 | 桌宠里的表现 |
+| --- | --- | --- |
+| `accounts[].credits` | 该账号当前可用积分 | 「余额」主数字（`countMode=available` 只合计可用号；`all` 为全部号） |
+| `accounts[].credits_total` | 累计发放积分 | 明细「累计积分」；用于区分真实消耗与积分校正（见文末「积分口径」） |
+| `accounts[].credits_expiry_buckets[]` | 各批积分的到期时间与剩余 | N 天内到期提醒、明细「最早到期」「该批剩余」 |
+| `accounts[].cooling` / `disabled` / `disabled_reason` | 冷却 / 禁用及原因（如 11140 上游限制） | 「健康 n/m」、冷却/禁用气泡、明细状态列与禁用原因 |
+| `accounts[].token_usage` | 该账号累计 token 与请求数 | 明细「累计 token」「请求数」 |
+| `accounts[].rate_limited_models[]` | 该账号在哪些模型上被限流、何时解 | 模型级限流气泡、明细「限流模型」列 |
+| `model_locks[]` | 池级模型锁（`servable/total`、`state`） | 「全池锁死」红色告警、可出票数提示 |
+| `credit_floor` / `daily_budget` | 积分保底值 / 今日预算（若有） | 保存在快照中；`daily_budget` 存在时「今日」优先取服务端值，否则本地账本累计 |
+| `total` / `healthy` / `cooling` / `disabled` | 账号池汇总 | HUD「健康 n/m」与安全提醒 |
+
+版本：按 WorkBuddy2API `1.13.0-panel` 的 `/status` 实测字段开发；`rate_limited_models`、`model_locks`、`daily_budget` 是可选键：老实例缺这些字段时，对应提醒会自动静默，其余功能不受影响。
 
 ## 三套皮肤
 
@@ -24,12 +45,13 @@
 
 ## 功能
 
-- **实时余额**：每 30 秒拉一次 `/status`，主数字显示**可用账号**合计，右上角同时显示**全部账号**合计（禁用/冷却号单独排除，见文末「余额口径」）
-- **消耗提示**：与上一轮比较，掉 N 就弹 `-N` 粉字 + 宠物抖动 + 换"吃饱了"表情 + 漫画气泡台词 + 提示音 + 记日志
-- **补充提示**：余额涨了显示 `+N` + 唱歌表情
-- **到期提醒**：`credits_expiry_buckets` 里 N 天内到期的额度合计，超阈值提醒
+- **实时积分**：每 30 秒拉一次 WorkBuddy2API `/status`，主数字显示**可用账号**积分合计，右上角同时显示**全部账号**积分合计（禁用/冷却号单独排除，见文末「积分口径」）
+- **消耗提示**：与上一轮比较，积分掉 N 就弹 `-N` 粉字 + 宠物抖动 + 换"吃饱了"表情 + 漫画气泡台词 + 提示音 + 记日志
+- **补充提示**：积分涨了显示 `+N` + 唱歌表情
+- **到期提醒**：`credits_expiry_buckets` 里 N 天内到期的积分合计，超阈值提醒
 - **池健康**：`healthy / total` 文字显示，冷却 / 禁用号也会提醒
-- **低余额告警**：低于 `lowBalanceWarn` 换警告表情（10 分钟不重复）
+- **模型级限流**：账号没坏但某个模型被上游 6004 限流时，气泡提示哪个号被锁、几点解、全池还能用几个号出票（见「模型级限流提醒」）
+- **低余额告警**：积分合计低于 `lowBalanceWarn` 换警告表情（10 分钟不重复）
 - **账号明细**：双击打开可排序表格，空号标红；禁用账号显示**禁用时间**和**禁用原因**（如「上游限制(11140) 需申诉解封」，鼠标悬停看原文）
 - **CSV 日志**：`logs/balance-yyyyMMdd.csv`，每轮一行
 - **透明置顶**：分层窗口逐像素 alpha，透明区域点击直接穿透，不挡桌面
@@ -39,9 +61,13 @@
 
 ## 快速开始
 
-1. 下载本仓库（或 Releases 里的 zip）解压到任意目录
-2. 复制 `config.example.json` 为 `config.json`，填入自己的 `apiUrl` 和 `token`
-3. 双击 `启动桌宠.vbs`
+1. 先有一个可访问的 **WorkBuddy2API** 实例（`workbuddy2api-panel`，账号池里已添加 WorkBuddy 账号），确认 `GET http://<host>:<port>/status` 带上 Bearer 能返回 JSON
+2. 下载本仓库（或 Releases 里的 zip）解压到任意目录
+3. 复制 `config.example.json` 为 `config.json`，填入自己的 `apiUrl` 和 `token`：
+   - `apiUrl`：WorkBuddy2API 实例的状态接口，例如 `http://your-host:7863/status`
+   - `token`：该实例的 API Key（`/status` 的 Bearer 凭据）。**不是** WorkBuddy 账号密码，也不是 GitHub token
+   - 如果只有控制台面板密钥：也可以把 `apiUrl` 指向面板同源接口 `https://<panel-host>/panel/api/overview`、`token` 填面板密钥，返回的 `accounts[]` / `model_locks[]` 字段相同（`1.13.0-panel` 实测可用）
+4. 双击 `启动桌宠.vbs`（启动后右键可「立即刷新」；余额数字一直是 `--` 时看 `logs/balance-*.csv` 的 `note=error` 行）
 
 > 也可以用 `调试启动.bat` 看控制台输出；`调试启动.bat --demo` 会在启动 4 秒后模拟一次 `-1234` 消耗，方便看提示效果。
 >
@@ -53,8 +79,8 @@
 
 ```json
 {
-  "apiUrl": "http://your-host/status",
-  "token": "YOUR_TOKEN",
+  "apiUrl": "http://your-host:7863/status",
+  "token": "YOUR_WORKBUDDY2API_KEY",
   "pollSeconds": 30,
   "zoom": 1.2,
   "topMost": true,
@@ -64,13 +90,19 @@
   "lowBalanceWarn": 20000,
   "expiryWarnDays": 7,
   "timeoutSeconds": 10,
-  "theme": "soft"
+  "theme": "soft",
+  "countMode": "available",
+  "lockWarn": true,
+  "lockWarnMinAccounts": 1,
+  "lockCooldownSeconds": 300,
+  "lockShowInHud": true,
+  "lockSound": false
 }
 ```
 
 | 字段 | 说明 |
 | --- | --- |
-| `apiUrl` / `token` | 状态接口和 Bearer Token（必填） |
+| `apiUrl` / `token` | WorkBuddy2API 的状态接口地址与 Bearer 凭据（实例 API Key；或面板 `overview` 接口 + 面板密钥），必填 |
 | `pollSeconds` | 轮询间隔，5–3600 秒 |
 | `timeoutSeconds` | 单次请求超时 |
 | `zoom` | 形象缩放 0.5–2.0，也可右键「大小」 |
@@ -88,7 +120,9 @@
 | `lockSound` | 锁事件是否出声，默认 `false` |
 | `x` / `y` | 窗口位置，删掉两行即回右下角 |
 
-接口返回结构需要包含：
+### WorkBuddy2API `/status` 返回结构（节选）
+
+桌宠读取的是 WorkBuddy2API 账号池的积分快照，字段名保持原样（这里只列用得到的键）：
 
 ```json
 {
@@ -232,9 +266,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - 桌宠形象、动作帧来自 [mdd111/deepseek-dafeiyu-pet](https://github.com/mdd111/deepseek-dafeiyu-pet) 的 `sprites/` 目录，按原仓库许可使用
 - 代码：MIT，见 [LICENSE](LICENSE)
 
-### 余额口径
+### 积分口径（WorkBuddy2API）
 
-`accounts[]` 里每个号都有 `credits`，但状态可能不正常：
+界面上的「余额」指的就是 WorkBuddy2API 的**积分**（`accounts[].credits`）。`accounts[]` 里每个 WorkBuddy 账号都有 `credits`，但状态可能不正常：
 
 | 状态 | 是否计入主数字（`countMode=available`） |
 | --- | --- |
@@ -243,16 +277,16 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 | 已禁用 `disabled=true` | ❌ 排除 |
 | `credits = 0` 但状态正常 | ✅ 计入（就是 0） |
 
-右上角「总 X」永远是**全部账号**的合计，两个数字一起看就知道被禁用/冷却的号占了多少。
+右上角「总 X」永远是**全部账号**的积分合计，两个数字一起看就知道被禁用/冷却的号占了多少。
 **消耗与到账判定始终按「总」计算**，这样账号状态来回切换时不会误报成消耗或到账。
 `本轮 / 今日` 两个数字的含义：
 
 - `本轮`：上一次同步比这一次多了多少（30 秒粒度）
 - `今日`：**当天 00:00 起**的消耗合计，程序重启后会从 `logs/balance-<今天>.csv` 里重新累加，跨天自动归零
 
-**校正不算消耗**（`src/DayLedger.cs`）：服务端 `/status` 没有 `daily_budget` 字段，今日只能本地累计。
+**校正不算消耗**（`src/DayLedger.cs`）：WorkBuddy2API 的 `/status` 不带 `daily_budget` 字段时，「今日」只能本地累计。
 但 `credits_sum` 下降不全是消费——手动「余额刷新」、积分包过期/回收会让 `credits_sum` 和 `credits_total`
-同时变，这是校正。判定规则：
+同时变，这是积分账本的校正。判定规则：
 
 - 下降且 `credits_total` 未变 → `consume`，计入 `本轮 / 今日`
 - 下降且 `credits_total` 变了 → `sync`，只写日志，不计入、不弹消耗动画
