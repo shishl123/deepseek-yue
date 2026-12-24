@@ -49,11 +49,12 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 - **消耗提示**：与上一轮比较，积分掉 N 就弹 `-N` 粉字 + 宠物抖动 + 换"吃饱了"表情 + 漫画气泡台词 + 提示音 + 记日志
 - **补充提示**：积分涨了显示 `+N` + 唱歌表情
 - **到期提醒**：`credits_expiry_buckets` 里 N 天内到期的积分合计，超阈值提醒
-- **池健康**：`healthy / total` 文字显示，冷却 / 禁用号也会提醒
-- **模型级限流**：账号没坏但某个模型被上游 6004 限流时，气泡提示哪个号被锁、几点解、全池还能用几个号出票（见「模型级限流提醒」）
+- **账号状态同步**：按 WorkBuddy2API 同一口径显示每个号 `可用 / 禁用 / 暂停选号 / 熔断 / 连败降权 / 积分冷却 / 限流冷却`，并给出禁用/异常原因（会话失效 12153、风控 11140、人工禁用、积分不足、429 限流、WAF 403 等）；状态变化才提醒（见「账号状态与禁用/异常原因」）
+- **池健康**：`healthy / total` 原样显示；异常汇总按派生状态（禁用 / 暂停 / 冷却降权）分别计数，不再把暂停算禁用、把降权算冷却
+- **模型级限流**：`rate_limit`（6004）与 `model_unavailable`（11102）分开提示；整池 `locked` 与 `starved` 区分，不把「没号服务」误报成模型锁死（见「模型级限流提醒」）
 - **低余额告警**：积分合计低于 `lowBalanceWarn` 换警告表情（10 分钟不重复）
-- **账号明细**：双击打开可排序表格，空号标红；禁用账号显示**禁用时间**和**禁用原因**（如「上游限制(11140) 需申诉解封」，鼠标悬停看原文）
-- **CSV 日志**：`logs/balance-yyyyMMdd.csv`，每轮一行
+- **账号明细**：双击打开可排序表格，列为状态、原因/说明、限流/不可用模型、连败、成功/失败、最近成功/最近异常等；悬停看上游原文与双时钟
+- **CSV 日志**：`logs/balance-yyyyMMdd.csv` 每轮一行；`logs/states-*.csv` 记状态变化；`logs/locks-*.csv` 记模型锁变化
 - **透明置顶**：分层窗口逐像素 alpha，透明区域点击直接穿透，不挡桌面
 - **拖动记忆位置**、托盘图标、开机自启脚本
 - **顺滑动作**：时间驱动的呼吸 / 摇摆、状态切换 0.16 秒交叉淡化、拖动倾斜与惯性、静止自动降帧（CPU 约 0.6%）
@@ -138,7 +139,12 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
       "credits_earliest_expiry": "2026-11-25T13:26:07+08:00",
       "credits_earliest_remaining": 1600,
       "credits_expiry_buckets": [{ "date": "2026-11-25", "expires_at": "…", "remain": 1600 }],
-      "cooling": false, "disabled": false,
+      "cooling": false, "disabled": false, "paused": false,
+      "cool_kind": "soft_rate", "cool_remaining_sec": 0, "until": "0001-01-01T00:00:00Z",
+      "reason": "", "disabled_reason": "",
+      "breaker_until": "0001-01-01T00:00:00Z", "breaker_fails": 0,
+      "degrade_until": "0001-01-01T00:00:00Z", "consecutive_fails": 0,
+      "success_count": 6, "err_total": 0, "last_success": "…", "last_err": "…",
       "token_usage": { "total_tokens": 18986, "request_count": 6 },
       "rate_limited_models": [
         { "model": "deepseek-v4.1-flash", "kind": "rate_limit",
@@ -156,24 +162,79 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 }
 ```
 
-`rate_limited_models` / `model_locks` 是**可选的**：老实例没有这两个键时，限流提醒整体静默，其余功能不受影响。
+`rate_limited_models` / `model_locks`、`paused`、`cool_kind`、`cool_remaining_sec`、`breaker_*`、`degrade_*` 都是**可选键**：老实例缺字段时按旧口径回落（开启中无 `cool_kind` 时从 `reason` 关键词判断 `hard_credit`/`soft_rate`，熔断用 `breaker_until` 现算），不会报错；企业版 `credits_total = -1` 表示不限量。
+
+## 账号状态与禁用/异常原因（对齐 WorkBuddy2API）
+
+桌宠不再只看 `cooling / disabled` 两个布尔量，而是按 WorkBuddy2API `pool.statusOf` + 面板 `renderAccounts()` 的同一套公式，从 `/status` 账号字段派生唯一状态：
+
+```
+bl   = breaker_until  - now     熔断剩余
+dg   = degrade_until  - now     连败降权剩余
+cool = max(cool_remaining_sec, bl, dg)
+
+disabled  →  禁用
+paused    →  暂停选号
+cool > 0  →  cool_kind=breaker / 熔断剩余占优           → 熔断
+              dg > cool_remaining_sec                     → 连败降权
+              cool_kind=hard_credit                       → 积分冷却
+              其他（soft_rate / unknown）                 → 限流冷却
+否则      →  可用
+```
+
+| 状态 | 含义 | 气泡 / 颜色 |
+| --- | --- | --- |
+| 禁用 | 需人工解冻：会话失效、上游风控、人工禁用等 | 红；`{昵称} 被禁用了：原因` |
+| 暂停选号 | 退出选号，但照常签到 / 保活 / 刷余额 | 蓝灰；`已暂停选号（仍照常保号）` |
+| 熔断 | `breaker_until` 未到期，连续失败触发的硬熔断 | 红；`连续失败熔断，X 后重试` |
+| 连败降权 | `degrade_until` 未到期，降权中 | 黄；`连败降权，剩 X（连败 N 次）` |
+| 积分冷却 | `hard_credit`：积分不足，冷却到次日 04:00 等签到 | 黄；`积分不足，冷却到 HH:mm 等签到` |
+| 限流冷却 | `soft_rate`：429 / WAF 403 等短冷却 | 黄；`上游限流(429)，剩 X` |
+| 可用 | 正常出票；仅被模型级限流的号账号整体仍是可用 | 绿；恢复时 `已解冻 / 恢复正常了` |
+
+**原因翻译**（`reason` / `disabled_reason` 原文 → 中文；tooltip 与 `states-*.csv` 保留原文）：
+
+| 上游原文特征 | 显示 |
+| --- | --- |
+| `12153 session dead` | 会话失效(12153)，需重新登录 |
+| `refresh session dead` | 刷新令牌失效，需重新登录 |
+| `11140` + `restricted` / `request illegal` | 上游风控限制(11140)，需在 WorkBuddy 内申诉 |
+| `manual` / `手工禁用` | 人工禁用 |
+| `429 rate limit` | 上游限流(429) |
+| `waf 403 block` | 网关 WAF 拦截(403) |
+| `余额不足` / `insufficient` | 积分不足，等签到恢复 |
+| `consecutive failures` | 连续失败降权 |
+| 其他 | 原文截断 32 字（完整原文在 tooltip / 日志） |
+
+**关键口径**
+
+- `reason` 只在状态为「禁用」或冷却类时展示；状态「可用」时上游残留的旧 `reason` 一律忽略（旧实例实测出现过 `cooling=false` 却仍带 `reason:"429 rate limit"`，不再误报成异常）。
+- 状态差集：只报种类变化（或冷却截止时刻延后超过 3 秒抖动），剩余时间自然流逝不报；启动首轮只 seed 不补报；同一账号同一状态 30 秒内不重复。
+- HUD 第三行有异常时显示 `禁 d · 停 p · 冷 c`（派生计数）；右侧 `健康 h/t` 仍按 `/status` 根汇总原样展示，不互相反推（旧实例曾出现根 `healthy=12/16` 而 16 个号 `cooling/disabled` 全为 false）。
+- 明细窗口列：`昵称 | 区域 | 状态 | 原因/说明 | 限流/不可用模型 | 当前积分 | 累计积分 | 最早到期 | 该批剩余 | 连败 | 成功/失败 | 最近成功 | 最近异常 | 累计 token | 请求数`；行色 禁用=深红、暂停=蓝灰、冷却类=琥珀。旧的「禁用时间」列已删除——WorkBuddy2API 没有该字段。
+- 企业版 `credits_total = -1` 显示「不限」，不计入 `累计发放` 与可用积分合计。
+- 日志：`logs/states-yyyyMMdd.csv`，列 `time,event,uid,nickname,realm,from,to,kind,reason,until,raw_reason`，`event ∈ added/changed/removed`；启动 seed 不写。
 
 ## 模型级限流提醒
 
-账号「没坏、没冷却」，但某个模型被上游 6004 限流时，之前桌宠什么都看不出来。现在补上了：
+模型级限流是**独立维度**：账号整体可用，只是某个模型暂时不能出票。
 
 | 事件 | 表现 |
 | --- | --- |
-| 出现新锁 | 黄气泡「{昵称} 的 {模型} 被限流了，{HH:mm} 才解，还能用 2/4 个号出票」+ 哭脸 2.6 秒 |
-| 全池锁死（`servable == 0` / `state=full`） | 红气泡「{模型} 全池锁死了，等到 {HH:mm} 吧…」+ 抖动 + 长驻 8 秒 |
-| 锁解开 | 绿气泡「{模型} 解锁啦，又能出票了」+ 唱歌 2.2 秒 |
-| 多号被锁（≥`lockWarnMinAccounts`） | 每 `lockCooldownSeconds` 最多一次汇总提醒 |
+| 账号级 `rate_limit`（6004）新增 | 黄气泡「{昵称} 的 {模型} 被限流，{until} 起网关重试，还能用 2/4 个号出票」 |
+| 账号级 `model_unavailable`（11102）新增 | 黄气泡「{昵称} 的 {模型} 模型不可用(11102)，X 后重新探测」——不是限流 |
+| 池级 `state=locked` | 红气泡「{模型}（域）整池被模型限流挡住，最早 {unlock_at} 解」+ 抖动，主数字转红 |
+| 池级 `state=starved` | 黄气泡「{模型}（域）此刻没号可服务（账号冷却/占满），不是模型锁」——不染红 |
+| 锁解开 | 绿气泡「{模型} 解锁啦，又能出票了」/「模型重新可用了」 |
+| 多号受影响（≥`lockWarnMinAccounts`） | 每 `lockCooldownSeconds` 最多一次汇总提醒 |
 
-锁集合是**快照**，内部按 `uid|域|模型` 做差集：只报「新增 / 消失」，延续中的锁保持静默，不会每 30 秒刷屏。进程启动时把现有锁记为已知、不补报（例外：一开机就全池锁死会报一次）。
+双时钟（面板 `rateLimitMeta` 同款）：`until` 是**网关最早重试**时刻（封顶），`reset_at` 是**上游称恢复**时刻；两者都有且 `until < reset_at` 时，明细 tooltip 同时写出两者与各自倒计时，表格短文本按网关口径倒计时。`kind=model_unavailable` 只显示「11102 不可用 · 剩 X / 等重新探测」，不写「限流」。
 
-- **HUD**：有锁时第三行变成 `锁 2 · 12-04 00:31 解`；全池锁死时主数字转红
-- **明细窗口**：状态列扩成 `禁用 / 熔断 / 冷却 / 限流 / 正常`，新增「限流模型」列（`deepseek-v4.1-flash(1.4小时)`），表头多一个「限流 N」
-- **日志**：`logs/balance-*.csv` 末尾追加 `locked_accounts,model_locks` 两列（旧文件沿用旧 10 列格式，不会错位）；`logs/locks-*.csv` 单记事件
+锁集合按 `uid|域|模型` 做差集，只报新增/消失；启动 seed 不补报（例外：一开机就是 `locked` 会报一次）。
+
+- **HUD**：有账号级锁时第三行 `锁 N · {最早截止} 解`；`locked` 时主数字转红
+- **明细**：「限流/不可用模型」列，例如 `deepseek-v4.1-flash(限流 · 剩 1时31分)`、`glm-5.3(11102 不可用 · 剩 20分00秒)`；tooltip 给原文与双时钟
+- **日志**：`logs/balance-*.csv` 末尾两列 `locked_accounts,model_locks`（旧文件走旧列格式）；`logs/locks-*.csv` 单记锁事件
 
 ```
 time,event,uid,nickname,realm,model,until,reset_at,reason
@@ -182,9 +243,12 @@ time,event,uid,nickname,realm,model,until,reset_at,reason
 
 ### 离线演练
 
-不连网、不碰线上池，用 `fixtures/` 里的脱敏快照回放（字段与真实 `/status` 一致，账号昵称已替换为 `acct-a`…`acct-e`）：
+不连网、不碰线上池，用 `fixtures/` 里的脱敏快照回放（字段与真实 `/status` 一致，账号昵称已替换为 `acct-*`）：
 
 ```bat
+:: 全状态覆盖：禁用(12153/11140/人工)、暂停、积分冷却、限流冷却、熔断、连败降权、可用、11102、企业版不限，以及模型锁 locked/starved/partial
+DeepSeekPet.exe --fixture fixtures\status-mixed.json
+
 :: 1 个（或 2 个）号被限流在 deepseek-v4.1-flash
 DeepSeekPet.exe --fixture fixtures\status-locked.json
 
@@ -195,7 +259,7 @@ DeepSeekPet.exe --fixture fixtures\status-locked.json --demo-lock
 DeepSeekPet.exe --fixture fixtures\status-full.json
 ```
 
-也可以直接双击 `离线演练.bat`。演练前先退出正在跑的桌宠（全局互斥量，同时只能一个实例）；把 `pollSeconds` 调成 5 更容易看到事件切换。
+也可以直接双击 `离线演练.bat`。演练前先退出正在跑的桌宠（全局互斥量，同时只能一个实例）；把 `pollSeconds` 调成 5 更容易看到事件切换。`status-mixed.json` 的时间锚点是 `2026-12-24 12:00 +08:00`，过期后冷却类会自动回落为「可用」；`tests/StatusDeriveTest.cs` 固定用该时刻断言。
 
 
 ## 交互
@@ -231,8 +295,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 │  ├─ Program.cs            入口、单实例、崩溃日志
 │  ├─ PetWindow.cs          分层窗口、绘制、动画、状态机、菜单、限流事件
 │  ├─ LayeredSurface.cs     DIB + UpdateLayeredWindow 逐像素 alpha
-│  ├─ StatusClient.cs       HTTP 拉取 + 快照解析（含 model_locks / rate_limited_models）
-│  ├─ ModelLock.cs          模型级限流锁结构、时间解析、剩余时间文本
+│  ├─ StatusClient.cs       HTTP 拉取 + 快照解析（含 model_locks / rate_limited_models / 账号状态字段）
+│  ├─ AccountState.cs       账号状态派生 + 原因翻译（对齐 WorkBuddy2API 面板口径）
+│  ├─ ModelLock.cs          模型级限流锁结构、时间解析、剩余时间/双时钟文本
 │  ├─ DayLedger.cs          今日消耗账本（校正不算消耗）
 │  ├─ Json.cs               零依赖迷你 JSON 解析器
 │  ├─ Config.cs             配置读写
@@ -244,8 +309,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 │  ├─ whale/                正/侧/背面大图
 │  ├─ sfx/                  提示音
 │  └─ icon.ico, icon.png
-├─ fixtures/                离线演练快照：status-locked / status-clear / status-full
-├─ tests/                   DayLedgerTest.cs + 样例日志（自测用）
+├─ fixtures/                离线演练快照：status-mixed / status-locked / status-clear / status-full
+├─ tests/                   DayLedgerTest.cs、StatusDeriveTest.cs + 样例日志（自测用）
 ├─ build.ps1
 ├─ 启动桌宠.vbs  调试启动.bat  离线演练.bat
 ├─ 安装开机自启.vbs  卸载开机自启.vbs
@@ -260,6 +325,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - **拖动**：定时器读 `GetAsyncKeyState(VK_LBUTTON)` 跟踪，避免丢失鼠标捕获；松手按位移区分拖动与点击
 - **零依赖**：HTTP 用 `HttpClient`（显式 `UseProxy = false`，避免首次请求代理探测卡 30 秒），JSON 自己解析
 - **绘制**：GDI+ 合成 → 20 fps 重绘；文字 `AntiAlias`，气泡/飘字带描边
+- **状态口径**：`AccountState.Derive` 一处派生，明细/气泡/HUD/日志共用；`Snapshot.Parse(json, days, now)` 可注入时间，单测用固定时钟
+- **日志兼容**：`balance-*.csv` 表头探测旧列；`states-*.csv` / `locks-*.csv` 独立文件，只追加不改旧数据
 
 ## 素材与许可
 
@@ -270,14 +337,14 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 界面上的「余额」指的就是 WorkBuddy2API 的**积分**（`accounts[].credits`）。`accounts[]` 里每个 WorkBuddy 账号都有 `credits`，但状态可能不正常：
 
-| 状态 | 是否计入主数字（`countMode=available`） |
+| 状态（`AccountState.Derive` 派生） | 是否计入主数字（`countMode=available`） |
 | --- | --- |
-| 正常（`cooling=false, disabled=false`） | ✅ 计入 |
-| 冷却中 `cooling=true` | ❌ 排除 |
-| 已禁用 `disabled=true` | ❌ 排除 |
-| `credits = 0` 但状态正常 | ✅ 计入（就是 0） |
+| 可用（**含仅被模型级限流的号**：账号整体仍能出票） | ✅ 计入 |
+| 禁用 / 暂停选号 / 熔断 / 连败降权 / 积分冷却 / 限流冷却 | ❌ 排除（暂停号仍保号但暂不接流量；连败降权到期前也不可用） |
+| `credits = 0` 但状态可用 | ✅ 计入（就是 0） |
+| 企业版 `credits_total = -1`（不限量） | ❌ 不参与合计，明细显示「不限」 |
 
-右上角「总 X」永远是**全部账号**的积分合计，两个数字一起看就知道被禁用/冷却的号占了多少。
+右上角「总 X」是全部有限积分账号的合计（不含企业版不限量）；主数字是派生状态为「可用」的账号积分。两个数字一起看就知道被禁用/暂停/冷却/降权的号占了多少。
 **消耗与到账判定始终按「总」计算**，这样账号状态来回切换时不会误报成消耗或到账。
 `本轮 / 今日` 两个数字的含义：
 
@@ -295,3 +362,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 `LoadDayConsumed()` 只累加 `note=consume` 且 `credits_total` 相比上一行没变的行，所以旧版本写下的
 校正行（如 2026-12-18 23:13:57 的 `849 consume`）重启后也会被跳过，历史 CSV 不用改。
 自测：`tests\DayLedgerTest.cs`（`csc /target:exe tests\DayLedgerTest.cs src\DayLedger.cs`）。
+
+状态口径自测：`tests\StatusDeriveTest.cs`（固定时钟 2026-12-24 12:00，覆盖 7 种状态、老实例回落、双时钟、11102、企业版、残留 reason 门控）：
+
+```powershell
+csc /target:exe /out:tests\StatusDeriveTest.exe /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll `
+    tests\StatusDeriveTest.cs src\Json.cs src\ModelLock.cs src\AccountState.cs src\StatusClient.cs
+tests\StatusDeriveTest.exe fixtures\status-mixed.json
+```

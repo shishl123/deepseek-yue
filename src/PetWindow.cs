@@ -24,6 +24,7 @@ namespace DshPet
         static readonly Color CRed = Color.FromArgb(255, 246, 118, 118);
         static readonly Color CGreen = Color.FromArgb(255, 96, 214, 168);
         static readonly Color CYellow = Color.FromArgb(255, 240, 202, 96);
+        static readonly Color CBlue = Color.FromArgb(255, 150, 178, 255);
 
         // ================= 外观皮肤 =================
 
@@ -206,6 +207,9 @@ namespace DshPet
         bool _lockSeeded;
         int _lockCount;
         bool _lockAll;
+        bool _lockStarved;
+        string _lastStarvedKey = "";
+        DateTime _starvedWarnAt = DateTime.MinValue;
         DateTime _lockFullWarnAt = DateTime.MinValue;
         DateTime _lockCountWarnAt = DateTime.MinValue;
         DateTime _lockClearWarnAt = DateTime.MinValue;
@@ -214,6 +218,43 @@ namespace DshPet
         ModelLock _demoLock;
         int _demoLockStage;
         DateTime _demoLockAt = DateTime.MinValue;
+
+        // ---------- 账号状态差集（禁用/暂停/熔断/降权/积分冷却/限流冷却） ----------
+        sealed class SeenState
+        {
+            public AccountKind Kind;
+            public DateTime Until;
+            public string RawReason = "";
+            public string Nickname = "";
+            public string Realm = "";
+        }
+        sealed class StateChange
+        {
+            public string Event = "";
+            public string Uid = "";
+            public string Nickname = "";
+            public string Realm = "";
+            public AccountKind FromKind = AccountKind.Available;
+            public AccountKind ToKind = AccountKind.Available;
+            public string FromLabel = "";
+            public string ToLabel = "";
+            public string KindKey = "";
+            public string ReasonText = "";
+            public string RawReason = "";
+            public DateTime Until = DateTime.MinValue;
+            public int RemainingSec;
+            public int Fails;
+            public int BreakerFails;
+        }
+        readonly Dictionary<string, SeenState> _seenStates = new Dictionary<string, SeenState>(StringComparer.Ordinal);
+        bool _stateSeeded;
+        DateTime _stateSummaryAt = DateTime.MinValue;
+        readonly Dictionary<string, DateTime> _stateWarnAt = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        int _derivedDisabled;
+        int _derivedPaused;
+        int _derivedCooling;
+        int _derivedAvailable;
+        bool _hasAbnormal;
 
         // ---------- HUD 文本 ----------
         string _v1 = "--", _r1 = "连接中", _l2 = "等待首次同步…", _r2 = "", _l3 = "", _r3 = "";
@@ -1115,6 +1156,7 @@ namespace DshPet
             while (_history.Count > 0 && (now - _history[0].Key).TotalMinutes > 60) _history.RemoveAt(0);
 
             CheckLocks(now);
+            CheckStates(now);
             UpdateHudText();
             CheckWarnings(now);
             Render();
@@ -1131,14 +1173,8 @@ namespace DshPet
                 ShowBalloon("余额只剩 " + Num(_snap.CreditsSum) + " 了，哥哥快续上！", CYellow, 7);
             }
 
-            if (_snap.Cooling > 0 || _snap.Disabled > 0)
-            {
-                if ((now - _poolWarnAt).TotalMinutes > 10)
-                {
-                    _poolWarnAt = now;
-                    ShowBalloon("池里有 " + _snap.Cooling.ToString() + " 个冷却、" + _snap.Disabled.ToString() + " 个禁用，注意下", CYellow, 6);
-                }
-            }
+            // 池内禁用 / 暂停 / 冷却 / 降权的汇总提醒改由 CheckStates（按派生状态口径）负责，
+            // 不再使用 /status 根计数：根 disabled 含 paused、根 cooling 含连败降权。
 
             if (_snap.ExpiringRemain > 0 && (now - _expiryWarnAt).TotalMinutes > 60)
             {
@@ -1221,10 +1257,25 @@ namespace DshPet
             string total = todayTotal > 0 ? ("-" + Num(todayTotal)) : "0";
             _l2 = "本轮 " + delta + " · 今日 " + total;
 
+            _derivedDisabled = _snap.DerivedDisabled;
+            _derivedPaused = _snap.DerivedPaused;
+            _derivedCooling = _snap.DerivedCooling;
+            _derivedAvailable = _snap.DerivedAvailable;
+            _hasAbnormal = (_derivedDisabled + _derivedPaused + _derivedCooling) > 0;
+
             if (_cfg.LockShowInHud && _lockCount > 0)
             {
                 ModelLock e = _snap.EarliestLock();
                 _l3 = "锁 " + _lockCount.ToString() + " · " + (e == null ? "未定" : e.UntilText() + " 解");
+            }
+            else if (_hasAbnormal)
+            {
+                // 派生状态计数（与 WorkBuddy2API 面板同口径）：禁用 / 暂停选号 / 冷却(含熔断、降权)
+                List<string> parts = new List<string>();
+                if (_derivedDisabled > 0) parts.Add("禁 " + _derivedDisabled.ToString());
+                if (_derivedPaused > 0) parts.Add("停 " + _derivedPaused.ToString());
+                if (_derivedCooling > 0) parts.Add("冷 " + _derivedCooling.ToString());
+                _l3 = string.Join(" · ", parts.ToArray());
             }
             else if (_snap.ExpiringRemain > 0)
                 _l3 = _cfg.ExpiryWarnDays.ToString() + "天到期 " + Num(_snap.ExpiringRemain);
@@ -1354,10 +1405,36 @@ namespace DshPet
                 if (n > 0) sb.Append(';');
                 sb.Append(l.Model);
                 if (l.Realm.Length > 0) sb.Append('@').Append(l.Realm);
-                sb.Append(':').Append(l.RemainText());
+                sb.Append(':').Append(l.IsUnavailable ? "不可用(11102)" : l.RemainText());
                 n++;
             }
             return sb.ToString();
+        }
+
+        static string RealmLabel(string realm)
+        {
+            string r = (realm ?? "").Trim();
+            if (r.Length == 0) return "池";
+            if (string.Equals(r, "global", StringComparison.OrdinalIgnoreCase)) return "国际域";
+            if (string.Equals(r, "cn", StringComparison.OrdinalIgnoreCase)) return "国内域";
+            return r;
+        }
+
+        void ShowModelLocked(ModelLock m, DateTime now)
+        {
+            _lockFullWarnAt = now;
+            SetState("error", 4);
+            string where = m.Realm.Length > 0 ? "（" + RealmLabel(m.Realm) + "）" : "";
+            ShowBalloon(m.Model + where + "整池被模型限流挡住，最早 " + m.UntilText() + " 解", CRed, 8, 90);
+            if (_cfg.LockSound) PlaySfx("consume");
+        }
+
+        void ShowStarvedModel(ModelLock m, DateTime now)
+        {
+            _starvedWarnAt = now;
+            string where = m.Realm.Length > 0 ? "（" + RealmLabel(m.Realm) + "）" : "";
+            ShowBalloon(m.Model + where + " 此刻没号可服务（账号冷却/占满），不是模型锁", CYellow, 7, 75);
+            if (_cfg.LockSound) PlaySfx("click");
         }
 
         /// <summary>把本轮锁集合与上一轮做差集：新增/消失才报，延续的静默。</summary>
@@ -1367,7 +1444,12 @@ namespace DshPet
             if (sn == null || !sn.Ok) return;
 
             ModelLock full = sn.FullyLockedModel();
+            ModelLock starved = sn.StarvedModel();
             _lockAll = full != null;
+            _lockStarved = starved != null;
+            string starvedKey = starved == null ? "" : (starved.Realm + "|" + starved.Model + "|" + starved.Until.Ticks);
+            bool starvedNew = starved != null && starvedKey != _lastStarvedKey;
+            _lastStarvedKey = starvedKey;
 
             Dictionary<string, ModelLock> cur = new Dictionary<string, ModelLock>(StringComparer.Ordinal);
             foreach (ModelLock l in sn.Locks) cur[l.Key] = l;
@@ -1378,13 +1460,11 @@ namespace DshPet
                 _seenLocks.Clear();
                 foreach (KeyValuePair<string, ModelLock> kv in cur) _seenLocks[kv.Key] = kv.Value;
                 _lockSeeded = true;
-                Dbg.W("lock seed count=" + _lockCount + " all=" + _lockAll + " field=" + sn.HasLockField);
-                if (_lockAll && _cfg.LockWarn && full != null)
+                Dbg.W("lock seed count=" + _lockCount + " all=" + _lockAll + " starved=" + _lockStarved + " field=" + sn.HasLockField);
+                if (_cfg.LockWarn)
                 {
-                    _lockFullWarnAt = now;
-                    SetState("error", 4);
-                    ShowBalloon(full.Model + " 全池锁死了，等到 " + full.UntilText() + " 吧…", CRed, 8, 90);
-                    if (_cfg.LockSound) PlaySfx("consume");
+                    if (_lockAll && full != null) ShowModelLocked(full, now);
+                    else if (starved != null) ShowStarvedModel(starved, now);
                 }
                 return;
             }
@@ -1399,21 +1479,36 @@ namespace DshPet
             _seenLocks.Clear();
             foreach (KeyValuePair<string, ModelLock> kv in cur) _seenLocks[kv.Key] = kv.Value;
 
-            if (added.Count == 0 && removed.Count == 0) return;
-
-            Dbg.W("lock diff added=" + added.Count + " removed=" + removed.Count + " total=" + _lockCount);
-            if (added.Count > 0) LogLocks(now, added, "added");
-            if (removed.Count > 0) LogLocks(now, removed, "removed");
+            bool changed = added.Count > 0 || removed.Count > 0;
+            if (changed)
+            {
+                Dbg.W("lock diff added=" + added.Count + " removed=" + removed.Count + " total=" + _lockCount + " all=" + _lockAll + " starved=" + _lockStarved);
+                if (added.Count > 0) LogLocks(now, added, "added");
+                if (removed.Count > 0) LogLocks(now, removed, "removed");
+            }
+            else if (starvedNew)
+            {
+                Dbg.W("lock starved new key=" + starvedKey);
+            }
 
             if (!_cfg.LockWarn) return;
+            bool fullFirstSeen = _lockAll && _lockFullWarnAt == DateTime.MinValue;
+            if (!changed && !starvedNew && !fullFirstSeen) return;
 
-            if (_lockAll && full != null && (now - _lockFullWarnAt).TotalSeconds >= _cfg.LockCooldownSeconds)
+            if (_lockAll && full != null && (changed || fullFirstSeen))
             {
-                _lockFullWarnAt = now;
-                SetState("error", 4);
-                ShowBalloon(full.Model + " 全池锁死了，等到 " + full.UntilText() + " 吧…", CRed, 8, 90);
-                if (_cfg.LockSound) PlaySfx("consume");
-                return;
+                if ((now - _lockFullWarnAt).TotalSeconds >= _cfg.LockCooldownSeconds || added.Count > 0)
+                {
+                    ShowModelLocked(full, now);
+                    return;
+                }
+            }
+
+            if (starved != null && starvedNew)
+            {
+                if ((now - _starvedWarnAt).TotalSeconds >= _cfg.LockCooldownSeconds)
+                    ShowStarvedModel(starved, now);
+                if (!changed) return;
             }
 
             if (added.Count > 0)
@@ -1425,25 +1520,44 @@ namespace DshPet
                 {
                     ModelLock a = added[0];
                     string who = string.IsNullOrEmpty(a.Nickname) ? "有号" : a.Nickname;
-                    ShowBalloon(who + " 的 " + a.Model + " 被限流了，" + a.UntilText() + " 才解" + servable, CYellow, 8, 70);
+                    if (a.IsUnavailable)
+                    {
+                        string when = a.HasUntil ? ("，" + a.UntilText() + " 后重新探测") : "，等待重新探测";
+                        ShowBalloon(who + " 的 " + a.Model + " 模型不可用(11102)" + when, CYellow, 8, 70);
+                    }
+                    else
+                    {
+                        string when = a.HasUntil ? a.UntilText() + " 起网关重试" : "解封时间未定";
+                        ShowBalloon(who + " 的 " + a.Model + " 被限流，" + when + servable, CYellow, 8, 70);
+                    }
                 }
                 else
                 {
                     ModelLock e = added[0];
+                    bool anyUnavailable = false, allUnavailable = true, sameModel = true;
                     foreach (ModelLock a in added)
+                    {
                         if (a.HasUntil && (!e.HasUntil || a.Until < e.Until)) e = a;
-                    ShowBalloon(added.Count.ToString() + " 个号被锁在 " + e.Model + " 上，最早 " + e.UntilText() + " 解" + servable, CYellow, 8, 70);
+                        if (a.IsUnavailable) anyUnavailable = true; else allUnavailable = false;
+                        if (a.Model != added[0].Model) sameModel = false;
+                    }
+                    if (allUnavailable && sameModel)
+                        ShowBalloon(added.Count.ToString() + " 个号在 " + e.Model + " 上模型不可用(11102)，等重新探测", CYellow, 8, 70);
+                    else if (!anyUnavailable && sameModel)
+                        ShowBalloon(added.Count.ToString() + " 个号被锁在 " + e.Model + " 上，最早 " + e.UntilText() + " 解" + servable, CYellow, 8, 70);
+                    else
+                        ShowBalloon(added.Count.ToString() + " 个号新增模型限流/不可用，最早 " + e.UntilText() + " 重试", CYellow, 8, 70);
                 }
                 if (_cfg.LockSound) PlaySfx("click");
                 return;
             }
 
-            if (_lockCount >= 2 && _lockCount >= _cfg.LockWarnMinAccounts
+            if (changed && _lockCount >= 2 && _lockCount >= _cfg.LockWarnMinAccounts
                 && (now - _lockCountWarnAt).TotalSeconds >= _cfg.LockCooldownSeconds)
             {
                 _lockCountWarnAt = now;
                 ModelLock e = sn.EarliestLock();
-                ShowBalloon("有 " + _lockCount.ToString() + " 个号被限流，" + (e == null ? "未定" : e.UntilText() + " 最早解"), CYellow, 6, 60);
+                ShowBalloon("有 " + _lockCount.ToString() + " 个号受模型限流/不可用影响，最早 " + (e == null ? "未定" : e.UntilText()) + " 可重试", CYellow, 6, 60);
                 return;
             }
 
@@ -1451,7 +1565,10 @@ namespace DshPet
             {
                 _lockClearWarnAt = now;
                 SetState("sing", 2.2);
-                ShowBalloon(removed[0].Model + " 解锁啦，又能出票了", CGreen, 5, 55);
+                if (removed[0].IsUnavailable)
+                    ShowBalloon(removed[0].Model + " 模型重新可用了", CGreen, 5, 55);
+                else
+                    ShowBalloon(removed[0].Model + " 解锁啦，又能出票了", CGreen, 5, 55);
             }
         }
 
@@ -1476,6 +1593,254 @@ namespace DshPet
                       .Append(Csv(l.UntilIso())).Append(',')
                       .Append(Csv(l.ResetAt == DateTime.MinValue ? "" : l.ResetAt.ToLocalTime().ToString("yyyy-MM-ddTHH:mm:sszzz", CultureInfo.InvariantCulture))).Append(',')
                       .Append(Csv(l.Reason)).Append("\r\n");
+                }
+                File.AppendAllText(file, sb.ToString(), create ? new UTF8Encoding(true) : new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ================= 账号状态差集（禁用 / 暂停 / 熔断 / 降权 / 冷却） =================
+
+        static bool SameUntil(DateTime a, DateTime b)
+        {
+            if (a == DateTime.MinValue && b == DateTime.MinValue) return true;
+            if (a == DateTime.MinValue || b == DateTime.MinValue) return false;
+            // 剩余秒是按秒向上取整的，不同轮次换算出的截止时刻允许 ±3 秒抖动，避免误报「变化」
+            return Math.Abs((a - b).TotalSeconds) < 3.0;
+        }
+
+        static string UntilLabel(DateTime until, DateTime now)
+        {
+            if (until == DateTime.MinValue) return "未定";
+            DateTime lt = until.ToLocalTime();
+            if (lt.Date == now.Date) return lt.ToString("HH:mm", CultureInfo.InvariantCulture);
+            return lt.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
+        }
+
+        StateChange MakeStateChange(string ev, string key, AccountInfo a, SeenState old, AccountState st)
+        {
+            StateChange ch = new StateChange();
+            ch.Event = ev;
+            ch.Uid = key;
+            ch.Nickname = a != null ? a.Nickname : "";
+            ch.Realm = a != null ? a.Realm : "";
+            ch.FromKind = old == null ? AccountKind.Available : old.Kind;
+            ch.FromLabel = old == null ? "—" : AccountState.LabelOf(old.Kind);
+            ch.ToKind = st.Kind;
+            ch.ToLabel = st.Label;
+            ch.KindKey = st.Key;
+            ch.ReasonText = st.ReasonText;
+            ch.RawReason = st.RawReason;
+            ch.Until = st.Until;
+            ch.RemainingSec = st.RemainingSec;
+            if (a != null) { ch.Fails = a.ConsecutiveFails; ch.BreakerFails = a.BreakerFails; }
+            return ch;
+        }
+
+        /// <summary>只报状态种类变化（或冷却截止时刻延长超过抖动）；剩余时间自然流逝不报。启动首轮只 seed。</summary>
+        void CheckStates(DateTime now)
+        {
+            Snapshot sn = _snap;
+            if (sn == null || !sn.Ok) return;
+
+            Dictionary<string, AccountState> cur = new Dictionary<string, AccountState>(StringComparer.Ordinal);
+            Dictionary<string, AccountInfo> info = new Dictionary<string, AccountInfo>(StringComparer.Ordinal);
+            foreach (AccountInfo a in sn.Accounts)
+            {
+                string key = string.IsNullOrEmpty(a.Uid) ? ("nick:" + a.Nickname) : a.Uid;
+                cur[key] = AccountState.Derive(a, now);
+                info[key] = a;
+            }
+
+            if (!_stateSeeded)
+            {
+                _seenStates.Clear();
+                foreach (KeyValuePair<string, AccountState> kv in cur)
+                {
+                    SeenState s = new SeenState();
+                    s.Kind = kv.Value.Kind; s.Until = kv.Value.Until; s.RawReason = kv.Value.RawReason;
+                    s.Nickname = info[kv.Key].Nickname; s.Realm = info[kv.Key].Realm;
+                    _seenStates[kv.Key] = s;
+                }
+                _stateSeeded = true;
+                Dbg.W("state seed total=" + cur.Count + " disabled=" + sn.DerivedDisabled + " paused=" + sn.DerivedPaused + " cooling=" + sn.DerivedCooling + " available=" + sn.DerivedAvailable);
+                if (_cfg.LockWarn) MaybeStateSummary(now);
+                return;
+            }
+
+            List<StateChange> changes = new List<StateChange>();
+            foreach (KeyValuePair<string, AccountState> kv in cur)
+            {
+                AccountState st = kv.Value;
+                AccountInfo a = info[kv.Key];
+                SeenState old;
+                if (!_seenStates.TryGetValue(kv.Key, out old))
+                {
+                    if (st.Kind != AccountKind.Available) changes.Add(MakeStateChange("added", kv.Key, a, null, st));
+                    continue;
+                }
+                if (old.Kind != st.Kind || !SameUntil(old.Until, st.Until))
+                    changes.Add(MakeStateChange("changed", kv.Key, a, old, st));
+            }
+            foreach (KeyValuePair<string, SeenState> kv in _seenStates)
+            {
+                if (cur.ContainsKey(kv.Key)) continue;
+                if (kv.Value.Kind == AccountKind.Available) continue;
+                StateChange ch = new StateChange();
+                ch.Event = "removed";
+                ch.Uid = kv.Key;
+                ch.Nickname = kv.Value.Nickname;
+                ch.Realm = kv.Value.Realm;
+                ch.FromKind = kv.Value.Kind;
+                ch.FromLabel = AccountState.LabelOf(kv.Value.Kind);
+                ch.ToKind = AccountKind.Available;
+                ch.ToLabel = "(移出池)";
+                ch.KindKey = AccountState.KeyOf(kv.Value.Kind);
+                ch.RawReason = kv.Value.RawReason;
+                ch.ReasonText = AccountState.TranslateReason(kv.Value.RawReason);
+                changes.Add(ch);
+            }
+
+            // 差量算完后，用本轮快照替换 baseline
+            _seenStates.Clear();
+            foreach (KeyValuePair<string, AccountState> kv in cur)
+            {
+                SeenState s = new SeenState();
+                s.Kind = kv.Value.Kind; s.Until = kv.Value.Until; s.RawReason = kv.Value.RawReason;
+                s.Nickname = info[kv.Key].Nickname; s.Realm = info[kv.Key].Realm;
+                _seenStates[kv.Key] = s;
+            }
+
+            if (changes.Count == 0)
+            {
+                if (_cfg.LockWarn) MaybeStateSummary(now);
+                return;
+            }
+
+            Dbg.W("state diff count=" + changes.Count);
+            LogStates(now, changes);
+            if (!_cfg.LockWarn) return;
+
+            // 高优先级先出；气泡层按 prio 抢断，低优先级不会盖掉仍在显示的高优先级
+            changes.Sort(delegate(StateChange x, StateChange y)
+            {
+                return StatePriority(y.ToKind, y.Event).CompareTo(StatePriority(x.ToKind, x.Event));
+            });
+            foreach (StateChange ch in changes)
+            {
+                if (ch.Event == "removed") continue;
+                string warnKey = ch.Uid + "|" + ch.KindKey;
+                DateTime last;
+                if (_stateWarnAt.TryGetValue(warnKey, out last) && (now - last).TotalSeconds < 30) continue;
+                _stateWarnAt[warnKey] = now;
+                ShowStateBubble(ch, now);
+            }
+            MaybeStateSummary(now);
+        }
+
+        static int StatePriority(AccountKind to, string ev)
+        {
+            if (ev == "removed") return 0;
+            switch (to)
+            {
+                case AccountKind.Disabled: return 95;
+                case AccountKind.Breaker: return 85;
+                case AccountKind.HardCredit: return 70;
+                case AccountKind.SoftRate: return 65;
+                case AccountKind.Degraded: return 65;
+                case AccountKind.Paused: return 55;
+                case AccountKind.Available: return 50;
+                default: return 10;
+            }
+        }
+
+        void ShowStateBubble(StateChange ch, DateTime now)
+        {
+            string who = string.IsNullOrEmpty(ch.Nickname) ? ch.Uid : ch.Nickname;
+            switch (ch.ToKind)
+            {
+                case AccountKind.Disabled:
+                    SetState("error", 3.2);
+                    ShowBalloon(who + " 被禁用了：" + (ch.ReasonText.Length > 0 ? ch.ReasonText : "未给原因"), CRed, 8, 95);
+                    if (_cfg.LockSound) PlaySfx("consume");
+                    break;
+                case AccountKind.Breaker:
+                    SetState("error", 3.0);
+                    ShowBalloon(who + " 连续失败熔断，" + AccountState.Dur(ch.RemainingSec) + " 后重试", CRed, 8, 85);
+                    if (_cfg.LockSound) PlaySfx("consume");
+                    break;
+                case AccountKind.HardCredit:
+                    SetState("error", 2.4);
+                    ShowBalloon(who + " 积分不足，冷却到 " + UntilLabel(ch.Until, now) + " 等签到", CYellow, 8, 70);
+                    if (_cfg.LockSound) PlaySfx("click");
+                    break;
+                case AccountKind.SoftRate:
+                    SetState("error", 2.4);
+                    ShowBalloon(who + " " + (ch.ReasonText.Length > 0 ? ch.ReasonText : "上游限流") + "，剩 " + AccountState.Dur(ch.RemainingSec), CYellow, 8, 65);
+                    if (_cfg.LockSound) PlaySfx("click");
+                    break;
+                case AccountKind.Degraded:
+                    SetState("error", 2.4);
+                    ShowBalloon(who + " 连败降权，剩 " + AccountState.Dur(ch.RemainingSec) + (ch.Fails > 0 ? "（连败 " + ch.Fails.ToString(CultureInfo.InvariantCulture) + " 次）" : ""), CYellow, 8, 65);
+                    if (_cfg.LockSound) PlaySfx("click");
+                    break;
+                case AccountKind.Paused:
+                    ShowBalloon(who + " 已暂停选号（仍照常保号）", CBlue, 7, 55);
+                    if (_cfg.LockSound) PlaySfx("click");
+                    break;
+                case AccountKind.Available:
+                    SetState("sing", 2.2);
+                    if (ch.FromKind == AccountKind.Disabled)
+                        ShowBalloon(who + " 已解冻，恢复正常了", CGreen, 6, 50);
+                    else
+                        ShowBalloon(who + " 恢复正常了", CGreen, 6, 50);
+                    if (_cfg.LockSound) PlaySfx("click");
+                    break;
+            }
+        }
+
+        /// <summary>池内异常汇总（禁用/暂停/冷却降权），按派生计数，不与旧根计数混淆。</summary>
+        void MaybeStateSummary(DateTime now)
+        {
+            Snapshot sn = _snap;
+            if (sn == null || !sn.Ok) return;
+            int dis = sn.DerivedDisabled, pau = sn.DerivedPaused, cool = sn.DerivedCooling;
+            int ab = dis + pau + cool;
+            if (ab <= 0) return;
+            if (ab < _cfg.LockWarnMinAccounts) return;
+            if ((now - _stateSummaryAt).TotalSeconds < _cfg.LockCooldownSeconds) return;
+            _stateSummaryAt = now;
+            List<string> parts = new List<string>();
+            if (dis > 0) parts.Add(dis.ToString(CultureInfo.InvariantCulture) + " 个禁用");
+            if (pau > 0) parts.Add(pau.ToString(CultureInfo.InvariantCulture) + " 个暂停");
+            if (cool > 0) parts.Add(cool.ToString(CultureInfo.InvariantCulture) + " 个冷却/降权");
+            ShowBalloon("池里有 " + string.Join("、", parts.ToArray()) + "，注意下", CYellow, 6, 45);
+        }
+
+        void LogStates(DateTime now, List<StateChange> changes)
+        {
+            try
+            {
+                string dir = Path.Combine(_cfg.BaseDir, "logs");
+                Directory.CreateDirectory(dir);
+                string file = Path.Combine(dir, "states-" + now.ToString("yyyyMMdd") + ".csv");
+                bool create = !File.Exists(file);
+                StringBuilder sb = new StringBuilder();
+                if (create) sb.Append("time,event,uid,nickname,realm,from,to,kind,reason,until,raw_reason\r\n");
+                foreach (StateChange ch in changes)
+                {
+                    string untilIso = ch.Until == DateTime.MinValue ? "" : ch.Until.ToLocalTime().ToString("yyyy-MM-ddTHH:mm:sszzz", CultureInfo.InvariantCulture);
+                    sb.Append(now.ToString("yyyy-MM-dd HH:mm:ss")).Append(',')
+                      .Append(ch.Event).Append(',')
+                      .Append(Csv(ch.Uid)).Append(',')
+                      .Append(Csv(ch.Nickname)).Append(',')
+                      .Append(Csv(ch.Realm)).Append(',')
+                      .Append(Csv(ch.FromLabel)).Append(',')
+                      .Append(Csv(ch.ToLabel)).Append(',')
+                      .Append(Csv(ch.KindKey)).Append(',')
+                      .Append(Csv(ch.ReasonText)).Append(',')
+                      .Append(Csv(untilIso)).Append(',')
+                      .Append(Csv(ch.RawReason)).Append("\r\n");
                 }
                 File.AppendAllText(file, sb.ToString(), create ? new UTF8Encoding(true) : new UTF8Encoding(false));
             }
@@ -1760,6 +2125,7 @@ namespace DshPet
             if (a == CRed.ToArgb()) return _skin.Bad;
             if (a == CGreen.ToArgb()) return _skin.Good;
             if (a == CYellow.ToArgb()) return _skin.Warn;
+            if (a == CBlue.ToArgb()) return _skin.Accent;
             if (a == CText.ToArgb()) return _skin.Value;
             return c;
         }
@@ -1771,6 +2137,7 @@ namespace DshPet
             return _cfg.Theme + "|" + _w + "x" + _h + "|" + _shown.ToString("0") + "|" + _v1
                  + "|" + _l2 + "|" + _l3 + "|" + _r1 + "|" + _r3 + "|" + _low.ToString() + "|" + _alt
                  + "|" + _lockCount.ToString() + (_lockAll ? "A" : "a")
+                 + "|" + _hasAbnormal.ToString() + _derivedDisabled.ToString() + "/" + _derivedPaused.ToString() + "/" + _derivedCooling.ToString()
                  + "|" + ElapsedText() + "|" + (flashing ? ((int)fl).ToString() : "-")
                  + "|" + (_snap == null ? "n" : (_snap.Ok ? "o" : "e"));
         }
@@ -1878,7 +2245,7 @@ namespace DshPet
                 DrawLabel(g, ElapsedText(), _fSmall, bDim, xr, y2 + (int)Math.Round(1 * d), s, SFRight);
 
                 float y3 = rc.Top + (int)Math.Round(52 * d);
-                DrawLabel(g, _l3, _fLine, ((_snap != null && _snap.ExpiringRemain > 0) || (_cfg.LockShowInHud && _lockCount > 0)) ? bWarn : bDim, x0, y3, s);
+                DrawLabel(g, _l3, _fLine, ((_snap != null && _snap.ExpiringRemain > 0) || (_cfg.LockShowInHud && _lockCount > 0) || _hasAbnormal) ? bWarn : bDim, x0, y3, s);
                 DrawLabel(g, _r3, _fSmall, bDot, xr, y3 + (int)Math.Round(1 * d), s, SFRight);
 
             }

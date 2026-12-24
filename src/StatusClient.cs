@@ -17,20 +17,49 @@ namespace DshPet
         public long CreditsTotal;
         public string EarliestExpiry = "";
         public long EarliestRemaining;
-        public bool Cooling;
-        public bool Disabled;
-        public string DisabledReason = "";
-        public string DisabledAt = "";
-        public long Tokens;
-        public long Requests;
+        public long CreditsExpiring;
 
-        // 账号级健康度（/status 已给出，之前被丢弃）
+        // ---- 账号状态字段（WorkBuddy2API /status accounts[]）----
+        public bool Cooling;              // 上游口径：until 或 breaker_until 未到期（不含连败降权）
+        public string CoolKind = "";      // hard_credit / soft_rate / breaker / unknown
+        public long CoolRemainingSec;     // 服务端权威剩余秒（含熔断取大）
+        public DateTime CoolUntil = DateTime.MinValue; // until
+        public bool Disabled;
+        public string DisabledReason = ""; // disabled_reason（仅禁用账号）
+        public string Reason = "";         // reason（冷却原因；旧实例可能残留，展示前必须按状态门控）
+        public bool Paused;                // 暂停选号：不接流量但照常保号
+        public int SoftStreak;
+
+        // ---- 运行统计 ----
+        public long SuccessCount;
+        public long ErrTotal;
+        public DateTime LastSuccess = DateTime.MinValue;
+        public DateTime LastErr = DateTime.MinValue;
+        public DateTime LastAuthFailAt = DateTime.MinValue;
+        public DateTime LastAuthOkAt = DateTime.MinValue;
         public int ConsecutiveFails;
         public DateTime DegradeUntil = DateTime.MinValue;
         public DateTime BreakerUntil = DateTime.MinValue;
+        public int BreakerFails;
+        public int InFlight;
+
+        public bool Enterprise;
+        public bool CheckinDone;
+
+        public long Tokens;
+        public long Requests;
 
         // 该账号被限流的模型清单（accounts[].rate_limited_models）
         public List<ModelLock> Locks = new List<ModelLock>();
+    }
+
+    public class RealmTotalsInfo
+    {
+        public int Total;
+        public int Healthy;
+        public int Cooling;
+        public int Disabled;
+        public int InFlightFull;
     }
 
     public class Snapshot
@@ -38,6 +67,7 @@ namespace DshPet
         public bool Ok;
         public string Error = "";
 
+        // ---- /status 根汇总原值（上游口径：disabled 含 paused；cooling 含熔断/降权）----
         public int Total;
         public int Healthy;
         public int Cooling;
@@ -45,6 +75,15 @@ namespace DshPet
         public int Paused;
         public int InFlightFull;
         public string Version = "";
+        public bool HasPausedRoot;
+        public Dictionary<string, RealmTotalsInfo> RealmTotals = new Dictionary<string, RealmTotalsInfo>(StringComparer.OrdinalIgnoreCase);
+
+        // ---- 按账号状态派生出的计数（展示与口径用这个）----
+        public int DerivedDisabled;
+        public int DerivedPaused;
+        public int DerivedCooling;   // 熔断 + 连败降权 + 积分冷却 + 限流冷却
+        public int DerivedAvailable;
+        public int UnlimitedAccounts;
 
         public long CreditsSum;
         public long CreditsTotalSum;
@@ -81,11 +120,6 @@ namespace DshPet
             return s;
         }
 
-        static DateTime ParseTime(string s)
-        {
-            return ModelLock.ParseTime(s);
-        }
-
         /// <summary>最早解锁的锁（优先有明确 until 的）。</summary>
         public ModelLock EarliestLock()
         {
@@ -113,22 +147,43 @@ namespace DshPet
             return "";
         }
 
-        /// <summary>全池锁死的那个模型；没有则 null。</summary>
+        /// <summary>
+        /// 整池被「模型级限流」锁住的那个模型（state=locked）。
+        /// starved（没号服务，但原因是账号级冷却/熔断/在途占满）不算模型锁死。
+        /// 兼容老实例与老夹具：state=full，或没有 state 且 servable==0 才视为 locked。
+        /// </summary>
         public ModelLock FullyLockedModel()
         {
             foreach (ModelLock m in ModelLocks)
             {
-                if (m.Servable == 0) return m;
-                if (string.Equals(m.State, "full", StringComparison.OrdinalIgnoreCase)) return m;
+                string st = (m.State ?? "").Trim().ToLowerInvariant();
+                if (st == "locked" || st == "full") return m;
+                if (st.Length == 0 && m.Servable == 0) return m;
+            }
+            return null;
+        }
+
+        /// <summary>此刻没有号能服务、但不是模型锁造成的（state=starved）。</summary>
+        public ModelLock StarvedModel()
+        {
+            foreach (ModelLock m in ModelLocks)
+            {
+                string st = (m.State ?? "").Trim().ToLowerInvariant();
+                if (st == "starved") return m;
             }
             return null;
         }
 
         public static Snapshot Parse(string json, int expiryWarnDays)
         {
+            return Parse(json, expiryWarnDays, DateTime.Now);
+        }
+
+        public static Snapshot Parse(string json, int expiryWarnDays, DateTime now)
+        {
             Snapshot snap = new Snapshot();
             snap.Raw = json;
-            snap.At = DateTime.Now;
+            snap.At = now;
             Dictionary<string, object> root = Json.Obj(Json.Parse(json));
             if (root == null) throw new FormatException("root is not an object");
 
@@ -136,11 +191,30 @@ namespace DshPet
             snap.Healthy = (int)Json.Long(root, "healthy", 0);
             snap.Cooling = (int)Json.Long(root, "cooling", 0);
             snap.Disabled = (int)Json.Long(root, "disabled", 0);
+            snap.HasPausedRoot = root.ContainsKey("paused");
             snap.Paused = (int)Json.Long(root, "paused", 0);
             snap.InFlightFull = (int)Json.Long(root, "in_flight_full", 0);
             snap.CreditFloor = Json.Long(root, "credit_floor", 0);
             snap.Version = Json.Str(root, "version", "");
             snap.HasLockField = root.ContainsKey("model_locks");
+
+            // ---------- 按域汇总（可选） ----------
+            Dictionary<string, object> rt = Json.Obj(Json.Get(root, "realm_totals"));
+            if (rt != null)
+            {
+                foreach (KeyValuePair<string, object> kv in rt)
+                {
+                    Dictionary<string, object> rd = Json.Obj(kv.Value);
+                    if (rd == null) continue;
+                    RealmTotalsInfo ri = new RealmTotalsInfo();
+                    ri.Total = (int)Json.Long(rd, "total", 0);
+                    ri.Healthy = (int)Json.Long(rd, "healthy", 0);
+                    ri.Cooling = (int)Json.Long(rd, "cooling", 0);
+                    ri.Disabled = (int)Json.Long(rd, "disabled", 0);
+                    ri.InFlightFull = (int)Json.Long(rd, "in_flight_full", 0);
+                    snap.RealmTotals[kv.Key] = ri;
+                }
+            }
 
             // ---------- 池级模型锁 ----------
             List<object> ml = Json.Arr(Json.Get(root, "model_locks"));
@@ -160,8 +234,8 @@ namespace DshPet
                     m.Servable = (int)Json.Long(d, "servable", -1);
                     m.Locked = (int)Json.Long(d, "locked", -1);
                     m.UntilRaw = Json.Str(d, "unlock_at", "");
-                    m.Until = ParseTime(m.UntilRaw);
-                    m.ResetAt = ParseTime(Json.Str(d, "fully_unlock_at", ""));
+                    m.Until = ModelLock.ParseTime(m.UntilRaw);
+                    m.ResetAt = ModelLock.ParseTime(Json.Str(d, "fully_unlock_at", ""));
                     if (m.Model.Length == 0) continue;
                     snap.ModelLocks.Add(m);
                 }
@@ -169,13 +243,14 @@ namespace DshPet
 
             long sum = 0, totalSum = 0, tokens = 0, avail = 0;
             int availCount = 0;
+            int unlimitedCount = 0;
+            int derivedDisabled = 0, derivedPaused = 0, derivedCooling = 0, derivedAvailable = 0;
             long expiring = 0;
             int expiringCount = 0;
             string earliest = "";
             long earliestRemain = 0;
             DateTime earliestDt = DateTime.MaxValue;
-            DateTime limit = DateTime.Now.AddDays(expiryWarnDays);
-            DateTime now = DateTime.Now;
+            DateTime limit = now.AddDays(expiryWarnDays);
 
             // ---- 今日用量（服务端口径，按天统计，跨日由服务端归零）----
             object dbRaw = Json.Get(root, "daily_budget");
@@ -209,14 +284,32 @@ namespace DshPet
                     a.CreditsTotal = Json.Long(d, "credits_total", 0);
                     a.EarliestExpiry = Json.Str(d, "credits_earliest_expiry", "");
                     a.EarliestRemaining = Json.Long(d, "credits_earliest_remaining", 0);
+                    a.CreditsExpiring = Json.Long(d, "credits_expiring", 0);
+
                     a.Cooling = Json.Bool(d, "cooling", false);
+                    a.CoolKind = Json.Str(d, "cool_kind", "");
+                    a.CoolRemainingSec = Json.Long(d, "cool_remaining_sec", 0);
+                    a.CoolUntil = ModelLock.ParseTime(Json.Str(d, "until", ""));
                     a.Disabled = Json.Bool(d, "disabled", false);
                     a.DisabledReason = Json.Str(d, "disabled_reason", "");
-                    if (a.DisabledReason.Length == 0) a.DisabledReason = Json.Str(d, "reason", "");
-                    a.DisabledAt = Json.Str(d, "disabled_at", "");
+                    a.Reason = Json.Str(d, "reason", "");
+                    a.Paused = Json.Bool(d, "paused", false);
+                    a.SoftStreak = (int)Json.Long(d, "soft_streak", 0);
+
+                    a.SuccessCount = Json.Long(d, "success_count", 0);
+                    a.ErrTotal = Json.Long(d, "err_total", 0);
+                    a.LastSuccess = ModelLock.ParseTime(Json.Str(d, "last_success", ""));
+                    a.LastErr = ModelLock.ParseTime(Json.Str(d, "last_err", ""));
+                    a.LastAuthFailAt = ModelLock.ParseTime(Json.Str(d, "last_auth_fail_at", ""));
+                    a.LastAuthOkAt = ModelLock.ParseTime(Json.Str(d, "last_auth_ok_at", ""));
                     a.ConsecutiveFails = (int)Json.Long(d, "consecutive_fails", 0);
-                    a.DegradeUntil = ParseTime(Json.Str(d, "degrade_until", ""));
-                    a.BreakerUntil = ParseTime(Json.Str(d, "breaker_until", ""));
+                    a.DegradeUntil = ModelLock.ParseTime(Json.Str(d, "degrade_until", ""));
+                    a.BreakerUntil = ModelLock.ParseTime(Json.Str(d, "breaker_until", ""));
+                    a.BreakerFails = (int)Json.Long(d, "breaker_fails", 0);
+                    a.InFlight = (int)Json.Long(d, "in_flight", 0);
+                    a.Enterprise = Json.Bool(d, "enterprise", false);
+                    a.CheckinDone = Json.Bool(d, "checkin_done", false);
+
                     Dictionary<string, object> tu = Json.Obj(Json.Get(d, "token_usage"));
                     if (tu != null)
                     {
@@ -224,7 +317,7 @@ namespace DshPet
                         a.Requests = Json.Long(tu, "request_count", 0);
                     }
 
-                    // ---------- 账号级模型锁 ----------
+                    // ---------- 账号级模型锁（独立维度，不影响账号状态） ----------
                     if (d.ContainsKey("rate_limited_models")) sawAccountLockKey = true;
                     List<object> rl = Json.Arr(Json.Get(d, "rate_limited_models"));
                     if (rl != null)
@@ -241,8 +334,8 @@ namespace DshPet
                             lk.Kind = Json.Str(rd, "kind", "rate_limit");
                             lk.Reason = Json.Str(rd, "reason", "");
                             lk.UntilRaw = Json.Str(rd, "until", "");
-                            lk.Until = ParseTime(lk.UntilRaw);
-                            lk.ResetAt = ParseTime(Json.Str(rd, "reset_at", ""));
+                            lk.Until = ModelLock.ParseTime(lk.UntilRaw);
+                            lk.ResetAt = ModelLock.ParseTime(Json.Str(rd, "reset_at", ""));
                             if (lk.Model.Length == 0) continue;
                             a.Locks.Add(lk);
                             accountLocks[lk.Key] = lk;
@@ -250,16 +343,26 @@ namespace DshPet
                     }
                     if (a.Locks.Count > 0) lockedAccounts++;
 
-                    sum += a.Credits;
-                    totalSum += a.CreditsTotal;
-                    if (!a.Cooling && !a.Disabled)
-                    {
-                        avail += a.Credits;
-                        availCount++;
-                    }
+                    // ---------- 派生状态与口径 ----------
+                    bool unlimited = a.CreditsTotal == -1;
+                    if (unlimited) unlimitedCount++;
+                    long creditVal = unlimited ? 0 : a.Credits;
+                    sum += creditVal;
+                    if (!unlimited) totalSum += a.CreditsTotal;
                     tokens += a.Tokens;
 
-                    DateTime ap = ParseTime(a.EarliestExpiry);
+                    AccountState st = AccountState.Derive(a, now);
+                    if (st.Kind == AccountKind.Disabled) derivedDisabled++;
+                    else if (st.Kind == AccountKind.Paused) derivedPaused++;
+                    else if (st.IsCoolingKind) derivedCooling++;
+                    else
+                    {
+                        derivedAvailable++;
+                        avail += creditVal;
+                        availCount++;
+                    }
+
+                    DateTime ap = ModelLock.ParseTime(a.EarliestExpiry);
                     if (ap != DateTime.MinValue && ap < earliestDt)
                     {
                         earliestDt = ap;
@@ -274,7 +377,7 @@ namespace DshPet
                         {
                             Dictionary<string, object> bd = Json.Obj(b);
                             if (bd == null) continue;
-                            DateTime bt = ParseTime(Json.Str(bd, "expires_at", ""));
+                            DateTime bt = ModelLock.ParseTime(Json.Str(bd, "expires_at", ""));
                             long remain = Json.Long(bd, "remain", 0);
                             if (bt == DateTime.MinValue) continue;
                             if (bt <= limit && bt >= now.AddDays(-1))
@@ -300,6 +403,13 @@ namespace DshPet
                 foreach (ModelLock m in snap.ModelLocks) snap.Locks.Add(m);
             }
             if (!snap.HasLockField && sawAccountLockKey) snap.HasLockField = true;
+
+            snap.DerivedDisabled = derivedDisabled;
+            snap.DerivedPaused = derivedPaused;
+            snap.DerivedCooling = derivedCooling;
+            snap.DerivedAvailable = derivedAvailable;
+            snap.UnlimitedAccounts = unlimitedCount;
+            if (!snap.HasPausedRoot) snap.Paused = derivedPaused;
 
             snap.CreditsSum = sum;
             snap.CreditsTotalSum = totalSum;

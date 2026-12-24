@@ -1,11 +1,12 @@
 using System;
 using System.Drawing;
 using System.Globalization;
+using System.Text;
 using System.Windows.Forms;
 
 namespace DshPet
 {
-    /// <summary>账号明细窗口。</summary>
+    /// <summary>账号明细窗口：状态与原因口径对齐 WorkBuddy2API（pool.statusOf + panel renderAccounts）。</summary>
     public class DetailsForm : Form
     {
         readonly Snapshot _snap;
@@ -13,10 +14,10 @@ namespace DshPet
         public DetailsForm(Snapshot snap, string fontName, Config cfg)
         {
             _snap = snap;
-            Text = "DeepSeek 池 · 账号余额明细";
+            Text = "WorkBuddy2API 积分池 · 账号明细";
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(1180, 620);
-            MinimumSize = new Size(720, 420);
+            Size = new Size(1320, 640);
+            MinimumSize = new Size(900, 420);
             Font = new Font(fontName, 9f);
             ShowInTaskbar = true;
             try
@@ -40,9 +41,10 @@ namespace DshPet
             head.Padding = new Padding(10, 0, 0, 0);
             head.Font = new Font(fontName, 10f);
             head.Text = string.Format(
-                "余额合计 {0}    累计发放 {1}    健康 {2}/{3}    冷却 {4}   禁用 {5}    限流 {6}    {7} 天内到期 {8}    更新于 {9:HH:mm:ss}",
-                N(snap.CreditsSum), N(snap.CreditsTotalSum), snap.Healthy, snap.Total, snap.Cooling, snap.Disabled,
-                snap.LockedAccounts, cfg.ExpiryWarnDays, N(snap.ExpiringRemain), snap.At);
+                "余额合计 {0}    累计发放 {1}    健康 {2}/{3}    禁用 {4}    暂停 {5}    冷却/降权 {6}    限流模型 {7}    {8} 天内到期 {9}    更新于 {10:HH:mm:ss}",
+                N(snap.CreditsSum), N(snap.CreditsTotalSum), snap.Healthy, snap.Total,
+                snap.DerivedDisabled, snap.DerivedPaused, snap.DerivedCooling, snap.Locks.Count,
+                cfg.ExpiryWarnDays, N(snap.ExpiringRemain), snap.At);
             root.Controls.Add(head, 0, 0);
 
             DataGridView grid = new DataGridView();
@@ -60,37 +62,41 @@ namespace DshPet
             grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(238, 241, 248);
             grid.ColumnHeadersDefaultCellStyle.Font = new Font(fontName, 9f, FontStyle.Bold);
             grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 250, 255);
+            grid.ShowCellToolTips = true;
 
-            grid.Columns.Add(Col("nickname", "昵称", 90));
-            grid.Columns.Add(Col("uid", "uid", 110));
-            grid.Columns.Add(Col("credits", "当前积分", 90));
-            grid.Columns.Add(Col("creditsTotal", "累计积分", 90));
-            grid.Columns.Add(Col("realm", "区域", 55));
-            grid.Columns.Add(Col("earliest", "最早到期", 140));
-            grid.Columns.Add(Col("remain", "该批剩余", 80));
-            grid.Columns.Add(Col("state", "状态", 70));
-            grid.Columns.Add(Col("locks", "限流模型", 180));
-            grid.Columns.Add(Col("tokens", "累计 token", 70));
-            grid.Columns.Add(Col("requests", "请求数", 55));
-            grid.Columns.Add(Col("disabledAt", "禁用时间", 120));
-            grid.Columns.Add(Col("reason", "禁用/异常原因", 380));
+            grid.Columns.Add(Col("nickname", "昵称", 86));
+            grid.Columns.Add(Col("realm", "区域", 42));
+            grid.Columns.Add(Col("state", "状态", 96));
+            grid.Columns.Add(Col("reason", "原因/说明", 190));
+            grid.Columns.Add(Col("locks", "限流/不可用模型", 165));
+            grid.Columns.Add(Col("credits", "当前积分", 62));
+            grid.Columns.Add(Col("creditsTotal", "累计积分", 62));
+            grid.Columns.Add(Col("earliest", "最早到期", 108));
+            grid.Columns.Add(Col("remain", "该批剩余", 58));
+            grid.Columns.Add(Col("fails", "连败", 42));
+            grid.Columns.Add(Col("okfail", "成功/失败", 68));
+            grid.Columns.Add(Col("lastSuccess", "最近成功", 86));
+            grid.Columns.Add(Col("lastErr", "最近异常", 86));
+            grid.Columns.Add(Col("tokens", "累计 token", 66));
+            grid.Columns.Add(Col("requests", "请求数", 48));
 
             grid.Rows.Clear();
             DateTime now = DateTime.Now;
             foreach (AccountInfo a in snap.Accounts)
             {
-                string state;
-                if (a.Disabled) state = "禁用";
-                else if (a.BreakerUntil != DateTime.MinValue && a.BreakerUntil > now) state = "熔断";
-                else if (a.Cooling) state = "冷却";
-                else if (a.Locks.Count > 0) state = "限流";
-                else state = "正常";
+                AccountState st = AccountState.Derive(a, now);
 
-                string locks = "";
+                string stateText = st.ShortLabel;
+                string reasonText = st.ReasonText;
+
+                string locksText = "";
+                string locksTip = "";
                 foreach (ModelLock l in a.Locks)
                 {
-                    if (locks.Length > 0) locks += "、";
-                    locks += l.Model + "(" + l.RemainText() + ")";
+                    if (locksText.Length > 0) locksText += "、";
+                    locksText += l.Model + "(" + l.CellText(now) + ")";
+                    if (locksTip.Length > 0) locksTip += "\n\n";
+                    locksTip += l.DetailText(now);
                 }
 
                 string expiry = "";
@@ -98,58 +104,110 @@ namespace DshPet
                 {
                     DateTime dt;
                     if (DateTime.TryParse(a.EarliestExpiry, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt) && dt.Year > 2000)
-                        expiry = dt.ToString("yyyy-MM-dd HH:mm");
+                        expiry = dt.ToString("MM-dd HH:mm");
                 }
                 catch { }
-                string disabledAt = "";
-                try
-                {
-                    DateTime dt2;
-                    if (DateTime.TryParse(a.DisabledAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt2) && dt2.Year > 2000)
-                        disabledAt = dt2.ToString("MM-dd HH:mm");
-                }
-                catch { }
+
+                bool unlimited = a.CreditsTotal == -1;
+                string creditsText = unlimited ? "不限" : N(a.Credits);
+                string totalText = unlimited ? "不限" : N(a.CreditsTotal);
+                string okfail = N(a.SuccessCount) + " / " + N(a.ErrTotal);
 
                 int idx = grid.Rows.Add(
-                    a.Nickname, a.Uid, N(a.Credits), N(a.CreditsTotal), a.Realm.Length > 0 ? a.Realm : "cn",
-                    expiry, N(a.EarliestRemaining),
-                    state, locks, N(a.Tokens), N(a.Requests), disabledAt, ShortReason(a.DisabledReason));
+                    string.IsNullOrEmpty(a.Nickname) ? "(未命名)" : a.Nickname,
+                    a.Realm.Length > 0 ? a.Realm : "cn",
+                    stateText, reasonText, locksText, creditsText, totalText, expiry, N(a.EarliestRemaining),
+                    a.ConsecutiveFails.ToString(CultureInfo.InvariantCulture), okfail,
+                    FmtShort(a.LastSuccess, now), FmtShort(a.LastErr, now), N(a.Tokens), N(a.Requests));
 
-                if (a.DisabledReason.Length > 0)
+                DataGridViewRow row = grid.Rows[idx];
+                row.Cells["nickname"].ToolTipText = "uid: " + a.Uid
+                    + (a.Enterprise ? "\n企业版账号" : "")
+                    + (a.CheckinDone ? "\n今日已签到" : "");
+                if (a.InFlight > 0)
+                    row.Cells["state"].ToolTipText = "在途请求：" + a.InFlight.ToString(CultureInfo.InvariantCulture);
+                if (locksTip.Length > 0)
+                    row.Cells["locks"].ToolTipText = locksTip;
+                row.Cells["fails"].ToolTipText = "连续失败 " + a.ConsecutiveFails.ToString(CultureInfo.InvariantCulture)
+                    + " 次；熔断失败计数 " + a.BreakerFails.ToString(CultureInfo.InvariantCulture)
+                    + (a.SoftStreak > 0 ? ("；连续软冷却 " + a.SoftStreak.ToString(CultureInfo.InvariantCulture) + " 次") : "");
+                if (st.IsAbnormal)
                 {
-                    grid.Rows[idx].Cells["reason"].ToolTipText = a.DisabledReason;
-                    grid.Rows[idx].DefaultCellStyle.ForeColor = Color.FromArgb(150, 60, 60);
+                    string tip = BuildReasonTip(a, st);
+                    if (tip.Length > 0)
+                    {
+                        row.Cells["reason"].ToolTipText = tip;
+                        row.Cells["state"].ToolTipText = tip;
+                    }
                 }
-                else if (a.Credits <= 0)
-                    grid.Rows[idx].DefaultCellStyle.ForeColor = Color.FromArgb(190, 60, 60);
-                else if (state == "限流")
-                    grid.Rows[idx].DefaultCellStyle.ForeColor = Color.FromArgb(196, 122, 20);
-                else if (state != "正常")
-                    grid.Rows[idx].DefaultCellStyle.ForeColor = Color.FromArgb(170, 130, 20);
+                else if (a.LastAuthFailAt != DateTime.MinValue || a.LastAuthOkAt != DateTime.MinValue)
+                {
+                    string tip = "最近鉴权成功：" + FmtFull(a.LastAuthOkAt) + "\n最近鉴权失败：" + FmtFull(a.LastAuthFailAt);
+                    row.Cells["state"].ToolTipText = tip;
+                }
+
+                Color color;
+                bool paint = true;
+                switch (st.Kind)
+                {
+                    case AccountKind.Disabled: color = Color.FromArgb(150, 60, 60); break;
+                    case AccountKind.Paused: color = Color.FromArgb(72, 96, 140); break;
+                    case AccountKind.Breaker:
+                    case AccountKind.Degraded:
+                    case AccountKind.HardCredit:
+                    case AccountKind.SoftRate:
+                        color = Color.FromArgb(168, 112, 18); break;
+                    default:
+                        color = Color.FromArgb(190, 60, 60);
+                        paint = !unlimited && a.Credits <= 0;
+                        break;
+                }
+                if (paint) row.DefaultCellStyle.ForeColor = color;
             }
             root.Controls.Add(grid, 0, 1);
         }
 
-        static string ShortReason(string r)
+        static string BuildReasonTip(AccountInfo a, AccountState st)
         {
-            if (string.IsNullOrEmpty(r)) return "";
-            string low = r.ToLowerInvariant();
-            if (low.Contains("11140") && low.Contains("restricted"))
-                return "上游限制(11140) 需申诉解封";
-            if (low.Contains("restricted by upstream")) return "上游限制";
-            if (low.Contains("unauthorized") || low.Contains("401")) return "鉴权失败(401)";
-            if (low.Contains("rate limit") || low.Contains("429")) return "限流(429)";
-            if (low.Contains("timeout") || low.Contains("timed out")) return "请求超时";
-            if (low.Contains("session") && low.Contains("expire")) return "会话过期";
-            return r.Length > 32 ? r.Substring(0, 32) + "…" : r;
+            StringBuilder sb = new StringBuilder();
+            if (st.Kind == AccountKind.Disabled)
+                sb.Append("禁用原因原文：").Append(a.DisabledReason.Length > 0 ? a.DisabledReason : (st.RawReason.Length > 0 ? st.RawReason : "(上游未提供)"));
+            else if (st.IsCoolingKind)
+                sb.Append("冷却原因原文：").Append(st.RawReason.Length > 0 ? st.RawReason : "(上游未提供)");
+            if (st.Until != DateTime.MinValue)
+                sb.Append("\n预计结束：").Append(st.Until.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
+                  .Append("（剩 ").Append(AccountState.Dur(st.RemainingSec)).Append("）");
+            if (st.Kind == AccountKind.Breaker || st.Kind == AccountKind.Degraded)
+                sb.Append("\n连续失败 ").Append(a.ConsecutiveFails.ToString(CultureInfo.InvariantCulture))
+                  .Append(" 次；熔断计数 ").Append(a.BreakerFails.ToString(CultureInfo.InvariantCulture));
+            if (a.SoftStreak > 0)
+                sb.Append("\n连续软冷却 ").Append(a.SoftStreak.ToString(CultureInfo.InvariantCulture)).Append(" 次");
+            if (a.LastAuthFailAt != DateTime.MinValue)
+                sb.Append("\n最近鉴权失败：").Append(FmtFull(a.LastAuthFailAt));
+            return sb.ToString();
         }
+
+        static string FmtShort(DateTime t, DateTime now)
+        {
+            if (t == DateTime.MinValue) return "—";
+            DateTime lt = t.ToLocalTime();
+            if (lt.Date == now.Date) return lt.ToString("HH:mm", CultureInfo.InvariantCulture);
+            return lt.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
+        }
+
+        static string FmtFull(DateTime t)
+        {
+            if (t == DateTime.MinValue) return "—";
+            return t.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        }
+
         static DataGridViewTextBoxColumn Col(string name, string header, int width)
         {
             DataGridViewTextBoxColumn c = new DataGridViewTextBoxColumn();
             c.Name = name;
             c.HeaderText = header;
             c.FillWeight = width;
-            c.MinimumWidth = 50;
+            c.MinimumWidth = 40;
             c.SortMode = DataGridViewColumnSortMode.Automatic;
             return c;
         }
