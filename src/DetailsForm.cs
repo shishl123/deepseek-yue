@@ -47,9 +47,9 @@ namespace DshPet
             head.Padding = new Padding(10, 0, 0, 0);
             head.Font = new Font(fontName, 10f);
             head.Text = string.Format(
-                "余额合计 {0}    累计发放 {1}    健康 {2}/{3}    禁用 {4}    暂停 {5}    冷却/降权 {6}    限流模型 {7}    {8} 天内到期 {9}    更新于 {10:HH:mm:ss}",
+                "余额合计 {0}    累计发放 {1}    健康 {2}/{3}    禁用 {4}    鉴权受阻 {5}    暂停 {6}    冷却/降权 {7}    限流模型 {8}    {9} 天内到期 {10}    更新于 {11:HH:mm:ss}",
                 N(snap.CreditsSum), N(snap.CreditsTotalSum), snap.Healthy, snap.Total,
-                snap.DerivedDisabled, snap.DerivedPaused, snap.DerivedCooling, lockedModels.Count,
+                snap.DerivedDisabled, snap.DerivedAuthBlocked, snap.DerivedPaused, snap.DerivedCooling, lockedModels.Count,
                 cfg.ExpiryWarnDays, N(snap.ExpiringRemain), snap.At);
             root.Controls.Add(head, 0, 0);
 
@@ -119,12 +119,19 @@ namespace DshPet
                 string totalText = unlimited ? "不限" : N(a.CreditsTotal);
                 string okfail = N(a.SuccessCount) + " / " + N(a.ErrTotal);
 
+                // 「最近异常」取业务 last_err 与鉴权 last_auth_fail_at 中较新的有效时间：
+                // 鉴权受阻号 last_err 常为零，不能因此显示 —。
+                DateTime recentErr = a.LastErr;
+                if (a.LastAuthFailAt != DateTime.MinValue && (recentErr == DateTime.MinValue || a.LastAuthFailAt > recentErr))
+                    recentErr = a.LastAuthFailAt;
+
+                string cleanName = TextRepair.Display(a.Nickname);
                 int idx = grid.Rows.Add(
-                    string.IsNullOrEmpty(a.Nickname) ? "(未命名)" : a.Nickname,
+                    string.IsNullOrEmpty(cleanName) ? "(未命名)" : cleanName,
                     a.Realm.Length > 0 ? a.Realm : "cn",
                     stateText, reasonText, locksText, creditsText, totalText, expiry, N(a.EarliestRemaining),
                     a.ConsecutiveFails.ToString(CultureInfo.InvariantCulture), okfail,
-                    FmtShort(a.LastSuccess, now), FmtShort(a.LastErr, now), N(a.Tokens), N(a.Requests));
+                    FmtShort(a.LastSuccess, now), FmtShort(recentErr, now), N(a.Tokens), N(a.Requests));
 
                 DataGridViewRow row = grid.Rows[idx];
                 row.Cells["nickname"].ToolTipText = "uid: " + a.Uid
@@ -134,9 +141,13 @@ namespace DshPet
                     row.Cells["state"].ToolTipText = "在途请求：" + a.InFlight.ToString(CultureInfo.InvariantCulture);
                 if (locksTip.Length > 0)
                     row.Cells["locks"].ToolTipText = locksTip;
-                row.Cells["fails"].ToolTipText = "连续失败 " + a.ConsecutiveFails.ToString(CultureInfo.InvariantCulture)
+                row.Cells["fails"].ToolTipText = "连续失败（业务） " + a.ConsecutiveFails.ToString(CultureInfo.InvariantCulture)
                     + " 次；熔断失败计数 " + a.BreakerFails.ToString(CultureInfo.InvariantCulture)
-                    + (a.SoftStreak > 0 ? ("；连续软冷却 " + a.SoftStreak.ToString(CultureInfo.InvariantCulture) + " 次") : "");
+                    + (a.SoftStreak > 0 ? ("；连续软冷却 " + a.SoftStreak.ToString(CultureInfo.InvariantCulture) + " 次") : "")
+                    + (a.AuthBlocked ? ("\n鉴权失败（独立计数） " + a.AuthFailures.ToString(CultureInfo.InvariantCulture) + " 次") : "");
+                row.Cells["lastErr"].ToolTipText = "最近业务失败：" + FmtFull(a.LastErr)
+                    + "\n最近鉴权失败：" + FmtFull(a.LastAuthFailAt)
+                    + "\n最近鉴权成功：" + FmtFull(a.LastAuthOkAt);
                 if (st.IsAbnormal)
                 {
                     string tip = BuildReasonTip(a, st);
@@ -157,6 +168,7 @@ namespace DshPet
                 switch (st.Kind)
                 {
                     case AccountKind.Disabled: color = Color.FromArgb(150, 60, 60); break;
+                    case AccountKind.AuthBlocked: color = Color.FromArgb(200, 80, 40); break;
                     case AccountKind.Paused: color = Color.FromArgb(90, 110, 150); break;
                     case AccountKind.Breaker:
                     case AccountKind.Degraded:
@@ -173,13 +185,42 @@ namespace DshPet
             root.Controls.Add(grid, 0, 1);
         }
 
+        static void AppendAuthTip(StringBuilder sb, AccountInfo a)
+        {
+            string err = TextRepair.Display(a.LastAuthError);
+            sb.Append("鉴权失败原文：").Append(err.Length > 0 ? err : "(上游未提供)");
+            sb.Append("\n已失败次数：").Append(a.AuthFailures.ToString(CultureInfo.InvariantCulture));
+            sb.Append("\n最近鉴权失败：").Append(FmtFull(a.LastAuthFailAt));
+            sb.Append("\n最近鉴权成功：").Append(FmtFull(a.LastAuthOkAt));
+        }
+
         static string BuildReasonTip(AccountInfo a, AccountState st)
         {
             StringBuilder sb = new StringBuilder();
             if (st.Kind == AccountKind.Disabled)
-                sb.Append("禁用原因原文：").Append(a.DisabledReason.Length > 0 ? a.DisabledReason : (st.RawReason.Length > 0 ? st.RawReason : "(上游未提供)"));
+            {
+                string dr = TextRepair.Display(a.DisabledReason.Length > 0 ? a.DisabledReason : st.RawReason);
+                sb.Append("禁用原因原文：").Append(dr.Length > 0 ? dr : "(上游未提供)");
+            }
+            else if (st.Kind == AccountKind.AuthBlocked)
+            {
+                AppendAuthTip(sb, a);
+            }
             else if (st.IsCoolingKind)
-                sb.Append("冷却原因原文：").Append(st.RawReason.Length > 0 ? st.RawReason : "(上游未提供)");
+            {
+                string cr = TextRepair.Display(st.RawReason);
+                sb.Append("冷却原因原文：").Append(cr.Length > 0 ? cr : "(上游未提供)");
+            }
+
+            if (st.Kind == AccountKind.Disabled && a.AuthBlocked)
+            {
+                // 禁用 + 鉴权受阻同时为真：标签按禁用（优先级更高），鉴权信息仍完整列出
+                sb.Append("\n另：鉴权受阻\n");
+                AppendAuthTip(sb, a);
+            }
+            if (st.Kind == AccountKind.AuthBlocked && a.Paused)
+                sb.Append("\n另：已暂停选号（仍照常保号）");
+
             if (st.Until != DateTime.MinValue)
                 sb.Append("\n预计结束：").Append(st.Until.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
                   .Append("（剩 ").Append(AccountState.Dur(st.RemainingSec)).Append("）");
@@ -188,7 +229,7 @@ namespace DshPet
                   .Append(" 次；熔断计数 ").Append(a.BreakerFails.ToString(CultureInfo.InvariantCulture));
             if (a.SoftStreak > 0)
                 sb.Append("\n连续软冷却 ").Append(a.SoftStreak.ToString(CultureInfo.InvariantCulture)).Append(" 次");
-            if (a.LastAuthFailAt != DateTime.MinValue)
+            if (st.Kind != AccountKind.AuthBlocked && st.Kind != AccountKind.Disabled && a.LastAuthFailAt != DateTime.MinValue)
                 sb.Append("\n最近鉴权失败：").Append(FmtFull(a.LastAuthFailAt));
             return sb.ToString();
         }

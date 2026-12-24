@@ -43,6 +43,11 @@ namespace DshPet
         public int BreakerFails;
         public int InFlight;
 
+        // ---- 账号级鉴权准入（工作台部署实例新增，老实例缺省为 false/0/""）----
+        public bool AuthBlocked;        // auth_blocked：被移出 healthy，冷却/禁用布尔量不会反映它
+        public long AuthFailures;       // auth_failures：重验余额的 401 鉴权失败计数（周期自增）
+        public string LastAuthError = ""; // last_auth_error：失败原文（可能是 UTF-8→Latin-1 乱码，显示层修复）
+
         public bool Enterprise;
         public bool CheckinDone;
 
@@ -80,6 +85,7 @@ namespace DshPet
 
         // ---- 按账号状态派生出的计数（展示与口径用这个）----
         public int DerivedDisabled;
+        public int DerivedAuthBlocked;
         public int DerivedPaused;
         public int DerivedCooling;   // 熔断 + 连败降权 + 积分冷却 + 限流冷却
         public int DerivedAvailable;
@@ -244,7 +250,7 @@ namespace DshPet
             long sum = 0, totalSum = 0, tokens = 0, avail = 0;
             int availCount = 0;
             int unlimitedCount = 0;
-            int derivedDisabled = 0, derivedPaused = 0, derivedCooling = 0, derivedAvailable = 0;
+            int derivedDisabled = 0, derivedAuthBlocked = 0, derivedPaused = 0, derivedCooling = 0, derivedAvailable = 0;
             long expiring = 0;
             int expiringCount = 0;
             string earliest = "";
@@ -307,6 +313,9 @@ namespace DshPet
                     a.BreakerUntil = ModelLock.ParseTime(Json.Str(d, "breaker_until", ""));
                     a.BreakerFails = (int)Json.Long(d, "breaker_fails", 0);
                     a.InFlight = (int)Json.Long(d, "in_flight", 0);
+                    a.AuthBlocked = Json.Bool(d, "auth_blocked", false);
+                    a.AuthFailures = Json.Long(d, "auth_failures", 0);
+                    a.LastAuthError = Json.Str(d, "last_auth_error", "");
                     a.Enterprise = Json.Bool(d, "enterprise", false);
                     a.CheckinDone = Json.Bool(d, "checkin_done", false);
 
@@ -353,6 +362,7 @@ namespace DshPet
 
                     AccountState st = AccountState.Derive(a, now);
                     if (st.Kind == AccountKind.Disabled) derivedDisabled++;
+                    else if (st.Kind == AccountKind.AuthBlocked) derivedAuthBlocked++;
                     else if (st.Kind == AccountKind.Paused) derivedPaused++;
                     else if (st.IsCoolingKind) derivedCooling++;
                     else
@@ -405,6 +415,7 @@ namespace DshPet
             if (!snap.HasLockField && sawAccountLockKey) snap.HasLockField = true;
 
             snap.DerivedDisabled = derivedDisabled;
+            snap.DerivedAuthBlocked = derivedAuthBlocked;
             snap.DerivedPaused = derivedPaused;
             snap.DerivedCooling = derivedCooling;
             snap.DerivedAvailable = derivedAvailable;

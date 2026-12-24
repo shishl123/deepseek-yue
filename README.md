@@ -21,13 +21,15 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 | `accounts[].credits_total` | 累计发放积分 | 明细「累计积分」；用于区分真实消耗与积分校正（见文末「积分口径」） |
 | `accounts[].credits_expiry_buckets[]` | 各批积分的到期时间与剩余 | N 天内到期提醒、明细「最早到期」「该批剩余」 |
 | `accounts[].cooling` / `disabled` / `disabled_reason` | 冷却 / 禁用及原因（如 11140 上游限制） | 「健康 n/m」、冷却/禁用气泡、明细状态列与禁用原因 |
+| `accounts[].auth_blocked` / `auth_failures` / `last_auth_error` | 账号级鉴权准入：被移出 healthy（如重验余额时上游 401 鉴权失败）；老实例无此字段 | 新状态「鉴权受阻」、橙红气泡、明细原因与鉴权失败次数、计入异常汇总、不计入可用积分 |
+| `accounts[].last_auth_fail_at` / `last_auth_ok_at` | 最近鉴权失败 / 成功时刻 | 明细「最近异常」取业务 `last_err` 与鉴权失败中较新者；状态 tooltip 列两者 |
 | `accounts[].token_usage` | 该账号累计 token 与请求数 | 明细「累计 token」「请求数」 |
 | `accounts[].rate_limited_models[]` | 该账号在哪些模型上被限流、何时解 | 模型级限流气泡、明细「限流模型」列 |
 | `model_locks[]` | 池级模型锁（`servable/total`、`state`） | 「全池锁死」红色告警、可出票数提示 |
 | `credit_floor` / `daily_budget` | 积分保底值 / 今日预算（若有） | 保存在快照中；`daily_budget` 存在时「今日」优先取服务端值，否则本地账本累计 |
 | `total` / `healthy` / `cooling` / `disabled` | 账号池汇总 | HUD「健康 n/m」与安全提醒 |
 
-版本：按 WorkBuddy2API `1.13.0-panel` 的 `/status` 实测字段开发；`rate_limited_models`、`model_locks`、`daily_budget` 是可选键：老实例缺这些字段时，对应提醒会自动静默，其余功能不受影响。
+版本：按 WorkBuddy2API `1.13.0-panel` 的 `/status` 实测字段开发；`rate_limited_models`、`model_locks`、`daily_budget`、`auth_blocked`、`auth_failures`、`last_auth_error` 是可选键：老实例缺这些字段时，对应提醒会自动静默（鉴权字段缺省按未受阻），其余功能不受影响。`auth_blocked` 三个字段是线上部署实例新增、仓库面板源码快照里还没有的字段，按可选兼容处理。
 
 ## 三套皮肤
 
@@ -49,8 +51,8 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 - **消耗提示**：与上一轮比较，积分掉 N 就弹 `-N` 粉字 + 宠物抖动 + 换"吃饱了"表情 + 漫画气泡台词 + 提示音 + 记日志
 - **补充提示**：积分涨了显示 `+N` + 唱歌表情
 - **到期提醒**：`credits_expiry_buckets` 里 N 天内到期的积分合计，超阈值提醒
-- **账号状态同步**：按 WorkBuddy2API 同一口径显示每个号 `可用 / 禁用 / 暂停选号 / 熔断 / 连败降权 / 积分冷却 / 限流冷却`，并给出禁用/异常原因（会话失效 12153、风控 11140、人工禁用、积分不足、429 限流、WAF 403 等）；状态变化才提醒（见「账号状态与禁用/异常原因」）
-- **池健康**：`healthy / total` 原样显示；异常汇总按派生状态（禁用 / 暂停 / 冷却降权）分别计数，不再把暂停算禁用、把降权算冷却
+- **账号状态同步**：按 WorkBuddy2API 同一口径显示每个号 `可用 / 禁用 / 鉴权受阻 / 暂停选号 / 熔断 / 连败降权 / 积分冷却 / 限流冷却`，并给出禁用/异常原因（会话失效 12153、风控 11140、人工禁用、重验余额 401 鉴权失败、积分不足、429 限流、WAF 403 等）；状态变化才提醒；上游 UTF-8→Latin-1 乱码在展示层修复、原文保留（见「账号状态与禁用/异常原因」）
+- **池健康**：`healthy / total` 原样显示；异常汇总按派生状态（禁用 / 鉴权受阻 / 暂停 / 冷却降权）分别计数，不再把暂停算禁用、把降权算冷却、把鉴权受阻算可用；可用积分与可用账号数排除鉴权受阻号
 - **模型级限流**：`rate_limit`（6004）与 `model_unavailable`（11102）分开提示；整池 `locked` 与 `starved` 区分，不把「没号服务」误报成模型锁死（见「模型级限流提醒」）
 - **低余额告警**：积分合计低于 `lowBalanceWarn` 换警告表情（10 分钟不重复）
 - **账号明细**：双击打开可排序表格，列为状态、原因/说明、限流/不可用模型、连败、成功/失败、最近成功/最近异常等；悬停看上游原文与双时钟
@@ -173,24 +175,26 @@ bl   = breaker_until  - now     熔断剩余
 dg   = degrade_until  - now     连败降权剩余
 cool = max(cool_remaining_sec, bl, dg)
 
-disabled  →  禁用
-paused    →  暂停选号
-cool > 0  →  cool_kind=breaker / 熔断剩余占优           → 熔断
-              dg > cool_remaining_sec                     → 连败降权
-              cool_kind=hard_credit                       → 积分冷却
-              其他（soft_rate / unknown）                 → 限流冷却
-否则      →  可用
+disabled       →  禁用（优先级最高）
+auth_blocked   →  鉴权受阻（账号级硬性移出 healthy；优先于暂停/冷却）
+paused         →  暂停选号
+cool > 0       →  cool_kind=breaker / 熔断剩余占优           → 熔断
+                  dg > cool_remaining_sec                     → 连败降权
+                  cool_kind=hard_credit                       → 积分冷却
+                  其他（soft_rate / unknown）                 → 限流冷却
+否则           →  可用
 ```
 
 | 状态 | 含义 | 气泡 / 颜色 |
 | --- | --- | --- |
-| 禁用 | 需人工解冻：会话失效、上游风控、人工禁用等 | 红；`{昵称} 被禁用了：原因` |
-| 暂停选号 | 退出选号，但照常签到 / 保活 / 刷余额 | 蓝灰；`已暂停选号（仍照常保号）` |
+| 禁用 | 需人工解冻：会话失效、上游风控、人工禁用等；若同时 `auth_blocked`，tooltip 仍列出鉴权失败信息 | 红；`{昵称} 被禁用了：原因` |
+| 鉴权受阻 | `auth_blocked=true`：例如重验余额时上游 401 鉴权失败（gateway HTML），被移出 `healthy`，需重新登录/刷新授权；`auth_failures` 周期自增只刷新次数，不重复弹泡 | 橙红；`{昵称} 鉴权受阻：重验余额：上游401鉴权失败（gateway HTML），需重新登录/刷新授权 · 已失败 N 次` |
+| 暂停选号 | 退出选号，但照常签到 / 保活 / 刷余额；若同时 `auth_blocked`，按鉴权受阻显示并在 tooltip 注明已暂停 | 蓝灰；`已暂停选号（仍照常保号）` |
 | 熔断 | `breaker_until` 未到期，连续失败触发的硬熔断 | 红；`连续失败熔断，X 后重试` |
 | 连败降权 | `degrade_until` 未到期，降权中 | 黄；`连败降权，剩 X（连败 N 次）` |
 | 积分冷却 | `hard_credit`：积分不足，冷却到次日 04:00 等签到 | 黄；`积分不足，冷却到 HH:mm 等签到` |
 | 限流冷却 | `soft_rate`：429 / WAF 403 等短冷却 | 黄；`上游限流(429)，剩 X` |
-| 可用 | 正常出票；仅被模型级限流的号账号整体仍是可用 | 绿；恢复时 `已解冻 / 恢复正常了` |
+| 可用 | 正常出票；仅被模型级限流的号账号整体仍是可用 | 绿；恢复时 `已解冻 / 鉴权恢复正常了 / 恢复正常了` |
 
 **原因翻译**（`reason` / `disabled_reason` 原文 → 中文；tooltip 与 `states-*.csv` 保留原文）：
 
@@ -202,6 +206,9 @@ cool > 0  →  cool_kind=breaker / 熔断剩余占优           → 熔断
 | `manual` / `手工禁用` | 人工禁用 |
 | `429 rate limit` | 上游限流(429) |
 | `waf 403 block` | 网关 WAF 拦截(403) |
+| `auth_blocked` 的 `last_auth_error` 含「重验余额」+`401` | 重验余额：上游401鉴权失败（gateway HTML），需重新登录/刷新授权 · 已失败 N 次 |
+| `last_auth_error` 其他含 `401` | 上游鉴权失败(401)，需重新登录/刷新授权 · 已失败 N 次 |
+| `auth_blocked=true` 但无 `last_auth_error` | 鉴权受阻（上游未给原文）· 已失败 N 次 |
 | `余额不足` / `insufficient` | 积分不足，等签到恢复 |
 | `consecutive failures` | 连续失败降权 |
 | 其他 | 原文截断 32 字（完整原文在 tooltip / 日志） |
@@ -209,11 +216,15 @@ cool > 0  →  cool_kind=breaker / 熔断剩余占优           → 熔断
 **关键口径**
 
 - `reason` 只在状态为「禁用」或冷却类时展示；状态「可用」时上游残留的旧 `reason` 一律忽略（旧实例实测出现过 `cooling=false` 却仍带 `reason:"429 rate limit"`，不再误报成异常）。
-- 状态差集：只报种类变化（或冷却截止时刻延后超过 3 秒抖动），剩余时间自然流逝不报；启动首轮只 seed 不补报；同一账号同一状态 30 秒内不重复。
-- HUD 第三行有异常时显示 `禁 d · 停 p · 冷 c`（派生计数）；右侧 `健康 h/t` 仍按 `/status` 根汇总原样展示，不互相反推（旧实例曾出现根 `healthy=12/16` 而 16 个号 `cooling/disabled` 全为 false）。
-- 明细窗口列：`昵称 | 区域 | 状态 | 原因/说明 | 限流/不可用模型 | 当前积分 | 累计积分 | 最早到期 | 该批剩余 | 连败 | 成功/失败 | 最近成功 | 最近异常 | 累计 token | 请求数`；行色 禁用=深红、暂停=蓝灰、冷却类=琥珀。旧的「禁用时间」列已删除——WorkBuddy2API 没有该字段。
+- 鉴权受阻只信 `auth_blocked=true`，不靠 `consecutive_fails` / `last_auth_fail_at` 推断；`auth_blocked=false` 时 `last_auth_error` / `auth_failures` 只是历史，不判异常、不进原因列。`last_auth_fail_at` 每轮刷新与 `auth_failures` 周期自增都不参与差集，不会重复弹泡或刷状态行。
+- 乱码修复（`src/TextRepair.cs`）：上游部分字符串是「UTF-8 字节被按 Latin-1 解码」（如 `莫扎特` → `è«æä¹`、401 错误文案）；仅当整串都在 Latin-1 区、严格 UTF-8 重解码成功且结果含 CJK 时用于**显示**（明细昵称、原因、气泡、`states-*.csv` 的 nickname/reason）；`raw_reason`、tooltip 原文保留原始值，不二次转换正常中文/英文/ASCII。
+- 状态差集：只报种类变化（或冷却截止时刻延后超过 3 秒抖动），剩余时间自然流逝不报；启动首轮只 seed 不补报；同一账号同一状态 30 秒内不重复。鉴权受阻优先级 92（禁用95 > 鉴权受阻92 > 全池锁死90 > 熔断85 > 积分冷却70 > 限流/降权65 > 暂停55 > 恢复50），消失时绿泡 `鉴权恢复正常了`。
+- 派生计数：`DerivedDisabled / DerivedAuthBlocked / DerivedPaused / DerivedCooling / DerivedAvailable` 五者互斥、和为账号数；`DerivedAvailable`（以及 `CreditsAvailable`、`AccountsAvailable`）**不含鉴权受阻号**。`CreditsSum / CreditsTotalSum` 仍统计全部有限积分号（冻结积分还在账本上，不能从消耗/到账判定里删掉）；可用积分主数字与「总」的差即冻结/不可用积分。
+- HUD 第三行有异常时显示 `禁 d · 阻 b · 停 p · 冷 c`（只列非零派生计数）；右侧 `健康 h/t` 仍按 `/status` 根汇总原样展示，不互相反推（旧实例曾出现根 `healthy=12/16` 而 16 个号 `cooling/disabled` 全为 false；新实例的 `healthy=12/15` 则正好等于 15 − 3 个 `auth_blocked`）。汇总气泡只在异常集合（uid=kind 签名）变化或启动 seed 时出现一次，受 `lockCooldownSeconds` 节流；`auth_failures` 自增不会让汇总每 5 分钟重复弹。
+- 明细窗口列：`昵称 | 区域 | 状态 | 原因/说明 | 限流/不可用模型 | 当前积分 | 累计积分 | 最早到期 | 该批剩余 | 连败 | 成功/失败 | 最近成功 | 最近异常 | 累计 token | 请求数`；行色 禁用=深红、鉴权受阻=橙红 `(200,80,40)`、暂停=蓝灰、冷却类=琥珀。旧的「禁用时间」列已删除——WorkBuddy2API 没有该字段。原因/说明为空显示 `—`；表头含 `鉴权受阻 N`，`限流模型 N` 按 (域, 模型) 去重。
+- 「最近异常」= `last_err` 与 `last_auth_fail_at` 中较新的有效时间（鉴权受阻号 `last_err` 常为零，不能显示 `—`）；tooltip 分列「最近业务失败 / 最近鉴权失败 / 最近鉴权成功」。`auth_failures` 不混入业务 `连败` 或 `成功/失败`（`连败` 的 tooltip 另列独立鉴权失败次数）。
 - 企业版 `credits_total = -1` 显示「不限」，不计入 `累计发放` 与可用积分合计。
-- 日志：`logs/states-yyyyMMdd.csv`，列 `time,event,uid,nickname,realm,from,to,kind,reason,until,raw_reason`，`event ∈ added/changed/removed`；启动 seed 不写。
+- 日志：`logs/states-yyyyMMdd.csv`，列 `time,event,uid,nickname,realm,from,to,kind,reason,until,raw_reason`，`event ∈ added/changed/removed`，`kind=auth_blocked` 时 `reason` 是解码后的中文、`raw_reason` 是原始 `last_auth_error`；启动 seed 不写。
 
 ## 模型级限流提醒
 
@@ -249,6 +260,9 @@ time,event,uid,nickname,realm,model,until,reset_at,reason
 :: 全状态覆盖：禁用(12153/11140/人工)、暂停、积分冷却、限流冷却、熔断、连败降权、可用、11102、企业版不限，以及模型锁 locked/starved/partial
 DeepSeekPet.exe --fixture fixtures\status-mixed.json
 
+:: 鉴权受阻（auth_blocked）+ 乱码修复：莫扎特 401 鉴权失败、禁用+鉴权、暂停+鉴权、auth_blocked=false 历史忽略、老字段缺失兼容
+DeepSeekPet.exe --fixture fixtures\status-authblocked.json
+
 :: 1 个（或 2 个）号被限流在 deepseek-v4.1-flash
 DeepSeekPet.exe --fixture fixtures\status-locked.json
 
@@ -259,7 +273,7 @@ DeepSeekPet.exe --fixture fixtures\status-locked.json --demo-lock
 DeepSeekPet.exe --fixture fixtures\status-full.json
 ```
 
-也可以直接双击 `离线演练.bat`。演练前先退出正在跑的桌宠（全局互斥量，同时只能一个实例）；把 `pollSeconds` 调成 5 更容易看到事件切换。`status-mixed.json` 的时间锚点是 `2026-12-24 12:00 +08:00`，过期后冷却类会自动回落为「可用」；`tests/StatusDeriveTest.cs` 固定用该时刻断言。
+也可以直接双击 `离线演练.bat`。演练前先退出正在跑的桌宠（全局互斥量，同时只能一个实例）；把 `pollSeconds` 调成 5 更容易看到事件切换。`status-mixed.json` 的时间锚点是 `2026-12-24 12:00 +08:00`，过期后冷却类会自动回落为「可用」；`status-authblocked.json` 的锚点是 `2026-12-24 22:00 +08:00`；`tests/StatusDeriveTest.cs` 分别固定用这两个时刻断言。`status-authblocked.json` 的昵称与 401 错误文案故意保存为上游实际返回的 UTF-8→Latin-1 乱码形态，用来验证展示层修复。
 
 
 ## 交互
@@ -295,8 +309,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 │  ├─ Program.cs            入口、单实例、崩溃日志
 │  ├─ PetWindow.cs          分层窗口、绘制、动画、状态机、菜单、限流事件
 │  ├─ LayeredSurface.cs     DIB + UpdateLayeredWindow 逐像素 alpha
-│  ├─ StatusClient.cs       HTTP 拉取 + 快照解析（含 model_locks / rate_limited_models / 账号状态字段）
-│  ├─ AccountState.cs       账号状态派生 + 原因翻译（对齐 WorkBuddy2API 面板口径）
+│  ├─ StatusClient.cs       HTTP 拉取 + 快照解析（含 model_locks / rate_limited_models / auth_blocked 等账号状态字段）
+│  ├─ AccountState.cs       账号状态派生 + 鉴权受阻/禁用/冷却原因翻译（对齐 WorkBuddy2API 面板口径）
+│  ├─ TextRepair.cs         展示层乱码修复（UTF-8 被按 Latin-1 解码的昵称/错误文案，原文不改）
 │  ├─ ModelLock.cs          模型级限流锁结构、时间解析、剩余时间/双时钟文本
 │  ├─ DayLedger.cs          今日消耗账本（校正不算消耗）
 │  ├─ Json.cs               零依赖迷你 JSON 解析器
@@ -309,7 +324,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 │  ├─ whale/                正/侧/背面大图
 │  ├─ sfx/                  提示音
 │  └─ icon.ico, icon.png
-├─ fixtures/                离线演练快照：status-mixed / status-locked / status-clear / status-full
+├─ fixtures/                离线演练快照：status-mixed / status-authblocked / status-locked / status-clear / status-full
 ├─ tests/                   DayLedgerTest.cs、StatusDeriveTest.cs + 样例日志（自测用）
 ├─ build.ps1
 ├─ 启动桌宠.vbs  调试启动.bat  离线演练.bat
@@ -325,7 +340,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - **拖动**：定时器读 `GetAsyncKeyState(VK_LBUTTON)` 跟踪，避免丢失鼠标捕获；松手按位移区分拖动与点击
 - **零依赖**：HTTP 用 `HttpClient`（显式 `UseProxy = false`，避免首次请求代理探测卡 30 秒），JSON 自己解析
 - **绘制**：GDI+ 合成 → 20 fps 重绘；文字 `AntiAlias`，气泡/飘字带描边
-- **状态口径**：`AccountState.Derive` 一处派生，明细/气泡/HUD/日志共用；`Snapshot.Parse(json, days, now)` 可注入时间，单测用固定时钟
+- **状态口径**：`AccountState.Derive` 一处派生（含新增 `auth_blocked` 准入与 `TextRepair` 展示修复），明细/气泡/HUD/日志共用；`Snapshot.Parse(json, days, now)` 可注入时间，单测用固定时钟
+- **鉴权受阻**：`auth_blocked` 只信上游布尔值；`auth_failures`/`last_auth_fail_at` 周期刷新不进差集（不重复弹泡/刷状态行），只刷新原因次数与「最近异常」；`auth_blocked=false` 时历史鉴权字段不判异常
 - **日志兼容**：`balance-*.csv` 表头探测旧列；`states-*.csv` / `locks-*.csv` 独立文件，只追加不改旧数据
 
 ## 素材与许可
@@ -340,11 +356,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 | 状态（`AccountState.Derive` 派生） | 是否计入主数字（`countMode=available`） |
 | --- | --- |
 | 可用（**含仅被模型级限流的号**：账号整体仍能出票） | ✅ 计入 |
-| 禁用 / 暂停选号 / 熔断 / 连败降权 / 积分冷却 / 限流冷却 | ❌ 排除（暂停号仍保号但暂不接流量；连败降权到期前也不可用） |
+| 禁用 / **鉴权受阻** / 暂停选号 / 熔断 / 连败降权 / 积分冷却 / 限流冷却 | ❌ 排除（鉴权受阻号已移出 healthy、积分冻结；暂停号仍保号但暂不接流量；连败降权到期前也不可用） |
 | `credits = 0` 但状态可用 | ✅ 计入（就是 0） |
 | 企业版 `credits_total = -1`（不限量） | ❌ 不参与合计，明细显示「不限」 |
 
-右上角「总 X」是全部有限积分账号的合计（不含企业版不限量）；主数字是派生状态为「可用」的账号积分。两个数字一起看就知道被禁用/暂停/冷却/降权的号占了多少。
+右上角「总 X」是全部有限积分账号的合计（不含企业版不限量）；主数字是派生状态为「可用」的账号积分（排除鉴权受阻号）。两个数字一起看就知道被禁用/鉴权受阻/暂停/冷却/降权的号占了多少——例如 2026-12-24 22:39 实测池：总 21,629、三个 `auth_blocked` 号冻结 7,244 积分，真实可用 14,384。
 **消耗与到账判定始终按「总」计算**，这样账号状态来回切换时不会误报成消耗或到账。
 `本轮 / 今日` 两个数字的含义：
 
@@ -363,10 +379,10 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 校正行（如 2026-12-18 23:13:57 的 `849 consume`）重启后也会被跳过，历史 CSV 不用改。
 自测：`tests\DayLedgerTest.cs`（`csc /target:exe tests\DayLedgerTest.cs src\DayLedger.cs`）。
 
-状态口径自测：`tests\StatusDeriveTest.cs`（固定时钟 2026-12-24 12:00，覆盖 7 种状态、老实例回落、双时钟、11102、企业版、残留 reason 门控）：
+状态口径自测：`tests\StatusDeriveTest.cs`（固定时钟 2026-12-24 12:00 / 22:00，覆盖 8 种状态含鉴权受阻、优先级、老实例回落、双时钟、11102、企业版、残留 reason 门控、`auth_failures` 自增不改变状态、乱码修复、可用积分排除鉴权受阻号）：
 
 ```powershell
 csc /target:exe /out:tests\StatusDeriveTest.exe /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll `
-    tests\StatusDeriveTest.cs src\Json.cs src\ModelLock.cs src\AccountState.cs src\StatusClient.cs
+    tests\StatusDeriveTest.cs src\Json.cs src\ModelLock.cs src\TextRepair.cs src\AccountState.cs src\StatusClient.cs
 tests\StatusDeriveTest.exe fixtures\status-mixed.json
 ```

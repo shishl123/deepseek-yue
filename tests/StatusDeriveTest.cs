@@ -6,8 +6,8 @@ using System.Text;
 using DshPet;
 
 // 控制台自测：
-//   csc /target:exe /out:StatusDeriveTest.exe /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll tests\StatusDeriveTest.cs src\Json.cs src\ModelLock.cs src\AccountState.cs src\StatusClient.cs
-// 用法：StatusDeriveTest.exe [fixtures\status-mixed.json]   （固定时间基准 2026-12-24 12:00:00 本地时间）
+//   csc /target:exe /out:StatusDeriveTest.exe /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll tests\StatusDeriveTest.cs src\Json.cs src\ModelLock.cs src\TextRepair.cs src\AccountState.cs src\StatusClient.cs
+// 用法：StatusDeriveTest.exe [fixtures\status-mixed.json]   （status-mixed 固定 2026-12-24 12:00；同时自动加载同目录 status-authblocked.json，固定 2026-12-24 22:00）
 internal static class StatusDeriveTest
 {
     static int _fail;
@@ -22,6 +22,15 @@ internal static class StatusDeriveTest
     {
         foreach (AccountInfo a in sn.Accounts) if (a.Uid == uid) return a;
         return null;
+    }
+
+    /// <summary>构造「UTF-8 字节被按 Latin-1 解码」的乱码串（上游实际返回形态）。</summary>
+    static string Mojibake(string s)
+    {
+        byte[] b = Encoding.UTF8.GetBytes(s);
+        char[] c = new char[b.Length];
+        for (int i = 0; i < b.Length; i++) c[i] = (char)b[i];
+        return new string(c);
     }
 
     static void Expect(Snapshot sn, DateTime now, string uid, AccountKind kind, string shortLabel, string reasonContains)
@@ -142,8 +151,85 @@ internal static class StatusDeriveTest
         AccountState ps = AccountState.Derive(pausedStale, now);
         Check("paused ignores stale reason", ps.Kind == AccountKind.Paused && ps.RawReason.Length == 0, ps.Kind + " raw=[" + ps.RawReason + "]");
 
-        // ---------- 老夹具仍可解析 ----------
+        // ---------- 鉴权受阻（auth_blocked）+ 乱码修复 ----------
         string dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        string mozMoj = Mojibake("莫扎特");
+        string errMoj = Mojibake("重验余额: 上游401鉴权失败 (gateway HTML)");
+        Check("TextRepair mojibake 莫扎特", TextRepair.Display(mozMoj) == "莫扎特", TextRepair.Display(mozMoj));
+        Check("TextRepair mojibake 401 error", TextRepair.Display(errMoj) == "重验余额: 上游401鉴权失败 (gateway HTML)", TextRepair.Display(errMoj));
+        Check("TextRepair idempotent", TextRepair.Display(TextRepair.Display(mozMoj)) == "莫扎特" && TextRepair.Display(TextRepair.Display(errMoj)) == "重验余额: 上游401鉴权失败 (gateway HTML)", "");
+        Check("TextRepair leaves normal Chinese/ASCII/Latin1 alone",
+            TextRepair.Display("迷") == "迷" && TextRepair.Display("abc 123") == "abc 123" && TextRepair.Display("café") == "café"
+            && TextRepair.Display(null) == "" && TextRepair.Display("") == "", "");
+        Check("TextRepair rejects replacement char", TextRepair.Display("è«\uFFFD") == "è«\uFFFD", TextRepair.Display("è«\uFFFD"));
+        Check("TextRepair(迷 mojibake)", TextRepair.Display(Mojibake("迷")) == "迷", TextRepair.Display(Mojibake("迷")));
+        Check("TranslateAuthError 401 balance", AccountState.TranslateAuthError("重验余额: 上游401鉴权失败 (gateway HTML)", 564)
+            == "重验余额：上游401鉴权失败（gateway HTML），需重新登录/刷新授权 · 已失败 564 次", AccountState.TranslateAuthError("重验余额: 上游401鉴权失败 (gateway HTML)", 564));
+        Check("TranslateAuthError generic 401", AccountState.TranslateAuthError("gateway 401 unauthorized", 5) == "上游鉴权失败(401)，需重新登录/刷新授权 · 已失败 5 次", AccountState.TranslateAuthError("gateway 401 unauthorized", 5));
+        Check("TranslateAuthError empty", AccountState.TranslateAuthError("", 0) == "鉴权受阻（上游未给原文）", AccountState.TranslateAuthError("", 0));
+
+        AccountInfo authNoErr = new AccountInfo();
+        authNoErr.AuthBlocked = true;
+        AccountState ane = AccountState.Derive(authNoErr, now);
+        Check("AuthBlocked without last_auth_error fallback", ane.Kind == AccountKind.AuthBlocked && ane.ShortLabel == "鉴权受阻" && ane.ReasonText == "鉴权受阻（上游未给原文）", ane.Kind + " [" + ane.ReasonText + "]");
+
+        AccountInfo authOverBreaker = new AccountInfo();
+        authOverBreaker.AuthBlocked = true;
+        authOverBreaker.BreakerUntil = now.AddMinutes(5);
+        authOverBreaker.Cooling = true;
+        AccountState aob = AccountState.Derive(authOverBreaker, now);
+        Check("AuthBlocked outranks breaker", aob.Kind == AccountKind.AuthBlocked, aob.Kind.ToString());
+
+        string authPath = Path.Combine(dir, "status-authblocked.json");
+        if (File.Exists(authPath))
+        {
+            DateTime anow = new DateTime(2026, 12, 24, 22, 0, 0, DateTimeKind.Local);
+            Snapshot asn = Snapshot.Parse(File.ReadAllText(authPath, Encoding.UTF8), 7, anow);
+            Check("auth fixture accounts = 6", asn.Accounts.Count == 6, "" + asn.Accounts.Count);
+            Check("auth fixture derived counts 1/2/0/0/3",
+                asn.DerivedDisabled == 1 && asn.DerivedAuthBlocked == 2 && asn.DerivedPaused == 0 && asn.DerivedCooling == 0 && asn.DerivedAvailable == 3,
+                asn.DerivedDisabled + "/" + asn.DerivedAuthBlocked + "/" + asn.DerivedPaused + "/" + asn.DerivedCooling + "/" + asn.DerivedAvailable);
+            Check("auth fixture root healthy=3 total=6 matches derived available", asn.Healthy == 3 && asn.Total == 6 && asn.Healthy == asn.DerivedAvailable, asn.Healthy + "/" + asn.Total);
+            Check("auth fixture credits sum/total = 6102/9340", asn.CreditsSum == 6102 && asn.CreditsTotalSum == 9340, asn.CreditsSum + "/" + asn.CreditsTotalSum);
+            Check("auth fixture available credits = 2226 (3 accounts)", asn.CreditsAvailable == 2226 && asn.AccountsAvailable == 3, asn.CreditsAvailable + " / " + asn.AccountsAvailable);
+
+            AccountInfo moz = Find(asn, "acc-auth-mozart");
+            if (moz == null) { Check("acc-auth-mozart exists", false, "missing"); }
+            else
+            {
+                AccountState ms = AccountState.Derive(moz, anow);
+                Check("mozart parsed auth fields", moz.AuthBlocked && moz.AuthFailures == 564 && moz.LastAuthError == errMoj && moz.LastAuthFailAt == anow.AddSeconds(-6), "blocked=" + moz.AuthBlocked + " failures=" + moz.AuthFailures + " failAt=" + moz.LastAuthFailAt.ToString("HH:mm:ss"));
+                Check("mozart state AuthBlocked + label", ms.Kind == AccountKind.AuthBlocked && ms.Label == "鉴权受阻" && ms.ShortLabel == "鉴权受阻" && ms.RemainingSec == 0 && ms.Until == DateTime.MinValue, ms.Kind + " / " + ms.ShortLabel);
+                Check("mozart reason text", ms.ReasonText == "重验余额：上游401鉴权失败（gateway HTML），需重新登录/刷新授权 · 已失败 564 次", ms.ReasonText);
+                Check("mozart RawReason keeps mojibake original", ms.RawReason == errMoj && TextRepair.Display(moz.Nickname) == "莫扎特", "rawLen=" + ms.RawReason.Length);
+                Check("mozart not counted available (frozen 3064)", asn.CreditsAvailable == 2226, "" + asn.CreditsAvailable);
+
+                // auth_failures 自增不改变 Kind/Until（差集不会因此产生事件）
+                long keepFails = moz.AuthFailures;
+                moz.AuthFailures = 565;
+                AccountState ms2 = AccountState.Derive(moz, anow);
+                Check("auth_failures increment keeps Kind/Until", ms2.Kind == ms.Kind && ms2.Until == ms.Until && ms2.ReasonText.Contains("已失败 565 次"), ms2.Kind + " " + ms2.ReasonText);
+                moz.AuthFailures = keepFails;
+            }
+
+            AccountInfo ad = Find(asn, "acc-auth-disabled");
+            AccountState ads = ad == null ? null : AccountState.Derive(ad, anow);
+            Check("disabled outranks auth_blocked", ads != null && ads.Kind == AccountKind.Disabled && ads.ReasonText == "人工禁用" && ads.RawReason == "manual disable (panel)", ads == null ? "null" : ads.Kind + " [" + ads.ReasonText + "]");
+
+            AccountInfo ap = Find(asn, "acc-auth-paused");
+            AccountState aps = ap == null ? null : AccountState.Derive(ap, anow);
+            Check("auth_blocked outranks paused", aps != null && aps.Kind == AccountKind.AuthBlocked && ap.Paused && aps.ReasonText.Contains("已失败 7 次"), aps == null ? "null" : aps.Kind + " [" + aps.ReasonText + "]");
+
+            AccountInfo sf = Find(asn, "acc-auth-stale-false");
+            AccountState sfs = sf == null ? null : AccountState.Derive(sf, anow);
+            Check("auth_blocked=false stays Available, auth history ignored", sfs != null && sfs.Kind == AccountKind.Available && sfs.ReasonText.Length == 0 && sfs.RawReason.Length == 0 && sf.LastAuthFailAt != DateTime.MinValue, sfs == null ? "null" : sfs.Kind + " [" + sfs.ReasonText + "]");
+        }
+        else
+        {
+            Check("fixtures/status-authblocked.json exists", false, authPath);
+        }
+
+        // ---------- 老夹具仍可解析 ----------
         string fullPath = Path.Combine(dir, "status-full.json");
         if (File.Exists(fullPath))
         {

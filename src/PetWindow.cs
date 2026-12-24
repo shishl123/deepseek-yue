@@ -25,6 +25,7 @@ namespace DshPet
         static readonly Color CGreen = Color.FromArgb(255, 96, 214, 168);
         static readonly Color CYellow = Color.FromArgb(255, 240, 202, 96);
         static readonly Color CBlue = Color.FromArgb(255, 150, 178, 255);
+        static readonly Color COrange = Color.FromArgb(255, 255, 140, 84);
 
         // ================= 外观皮肤 =================
 
@@ -249,8 +250,10 @@ namespace DshPet
         readonly Dictionary<string, SeenState> _seenStates = new Dictionary<string, SeenState>(StringComparer.Ordinal);
         bool _stateSeeded;
         DateTime _stateSummaryAt = DateTime.MinValue;
+        string _stateSummarySig = "";
         readonly Dictionary<string, DateTime> _stateWarnAt = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         int _derivedDisabled;
+        int _derivedAuthBlocked;
         int _derivedPaused;
         int _derivedCooling;
         int _derivedAvailable;
@@ -1258,10 +1261,11 @@ namespace DshPet
             _l2 = "本轮 " + delta + " · 今日 " + total;
 
             _derivedDisabled = _snap.DerivedDisabled;
+            _derivedAuthBlocked = _snap.DerivedAuthBlocked;
             _derivedPaused = _snap.DerivedPaused;
             _derivedCooling = _snap.DerivedCooling;
             _derivedAvailable = _snap.DerivedAvailable;
-            _hasAbnormal = (_derivedDisabled + _derivedPaused + _derivedCooling) > 0;
+            _hasAbnormal = (_derivedDisabled + _derivedAuthBlocked + _derivedPaused + _derivedCooling) > 0;
 
             if (_cfg.LockShowInHud && _lockCount > 0)
             {
@@ -1270,9 +1274,10 @@ namespace DshPet
             }
             else if (_hasAbnormal)
             {
-                // 派生状态计数（与 WorkBuddy2API 面板同口径）：禁用 / 暂停选号 / 冷却(含熔断、降权)
+                // 派生状态计数（与 WorkBuddy2API 口径）：禁用 / 鉴权受阻 / 暂停选号 / 冷却(含熔断、降权)
                 List<string> parts = new List<string>();
                 if (_derivedDisabled > 0) parts.Add("禁 " + _derivedDisabled.ToString());
+                if (_derivedAuthBlocked > 0) parts.Add("阻 " + _derivedAuthBlocked.ToString());
                 if (_derivedPaused > 0) parts.Add("停 " + _derivedPaused.ToString());
                 if (_derivedCooling > 0) parts.Add("冷 " + _derivedCooling.ToString());
                 _l3 = string.Join(" · ", parts.ToArray());
@@ -1663,7 +1668,7 @@ namespace DshPet
                     _seenStates[kv.Key] = s;
                 }
                 _stateSeeded = true;
-                Dbg.W("state seed total=" + cur.Count + " disabled=" + sn.DerivedDisabled + " paused=" + sn.DerivedPaused + " cooling=" + sn.DerivedCooling + " available=" + sn.DerivedAvailable);
+                Dbg.W("state seed total=" + cur.Count + " disabled=" + sn.DerivedDisabled + " authblocked=" + sn.DerivedAuthBlocked + " paused=" + sn.DerivedPaused + " cooling=" + sn.DerivedCooling + " available=" + sn.DerivedAvailable);
                 if (_cfg.LockWarn) MaybeStateSummary(now);
                 return;
             }
@@ -1744,6 +1749,7 @@ namespace DshPet
             switch (to)
             {
                 case AccountKind.Disabled: return 95;
+                case AccountKind.AuthBlocked: return 92;
                 case AccountKind.Breaker: return 85;
                 case AccountKind.HardCredit: return 70;
                 case AccountKind.SoftRate: return 65;
@@ -1756,12 +1762,18 @@ namespace DshPet
 
         void ShowStateBubble(StateChange ch, DateTime now)
         {
-            string who = string.IsNullOrEmpty(ch.Nickname) ? ch.Uid : ch.Nickname;
+            string cleanName = TextRepair.Display(ch.Nickname);
+            string who = string.IsNullOrEmpty(cleanName) ? ch.Uid : cleanName;
             switch (ch.ToKind)
             {
                 case AccountKind.Disabled:
                     SetState("error", 3.2);
                     ShowBalloon(who + " 被禁用了：" + (ch.ReasonText.Length > 0 ? ch.ReasonText : "未给原因"), CRed, 8, 95);
+                    if (_cfg.LockSound) PlaySfx("consume");
+                    break;
+                case AccountKind.AuthBlocked:
+                    SetState("error", 3.5);
+                    ShowBalloon(who + " 鉴权受阻：" + (ch.ReasonText.Length > 0 ? ch.ReasonText : "重验余额时上游401鉴权失败，需重新登录/刷新授权"), COrange, 9, 92);
                     if (_cfg.LockSound) PlaySfx("consume");
                     break;
                 case AccountKind.Breaker:
@@ -1792,6 +1804,8 @@ namespace DshPet
                     SetState("sing", 2.2);
                     if (ch.FromKind == AccountKind.Disabled)
                         ShowBalloon(who + " 已解冻，恢复正常了", CGreen, 6, 50);
+                    else if (ch.FromKind == AccountKind.AuthBlocked)
+                        ShowBalloon(who + " 鉴权恢复正常了", CGreen, 6, 50);
                     else
                         ShowBalloon(who + " 恢复正常了", CGreen, 6, 50);
                     if (_cfg.LockSound) PlaySfx("click");
@@ -1799,19 +1813,36 @@ namespace DshPet
             }
         }
 
-        /// <summary>池内异常汇总（禁用/暂停/冷却降权），按派生计数，不与旧根计数混淆。</summary>
+        /// <summary>
+        /// 池内异常汇总（禁用/鉴权受阻/暂停/冷却降权），按派生计数。
+        /// 只有异常集合的计数签名变化（或首次出现）才重建一次，受 lockCooldownSeconds 节流；
+        /// auth_failures 每 5 分钟自增但签名不变，不会周期性重复弹汇总。
+        /// </summary>
         void MaybeStateSummary(DateTime now)
         {
             Snapshot sn = _snap;
             if (sn == null || !sn.Ok) return;
-            int dis = sn.DerivedDisabled, pau = sn.DerivedPaused, cool = sn.DerivedCooling;
-            int ab = dis + pau + cool;
-            if (ab <= 0) return;
+            int dis = sn.DerivedDisabled, auth = sn.DerivedAuthBlocked, pau = sn.DerivedPaused, cool = sn.DerivedCooling;
+            int ab = dis + auth + pau + cool;
+            if (ab <= 0) { _stateSummarySig = ""; return; }
             if (ab < _cfg.LockWarnMinAccounts) return;
+            // 异常集合签名：uid=kind，排序拼接。计数/成员不变时（auth_failures 轮询自增）不重建汇总。
+            List<string> sigParts = new List<string>();
+            foreach (AccountInfo a in sn.Accounts)
+            {
+                AccountState st = AccountState.Derive(a, now);
+                if (st.IsAbnormal)
+                    sigParts.Add((string.IsNullOrEmpty(a.Uid) ? ("nick:" + a.Nickname) : a.Uid) + "=" + st.Key);
+            }
+            sigParts.Sort(StringComparer.Ordinal);
+            string sig = string.Join(",", sigParts.ToArray());
+            if (sig == _stateSummarySig) return;
             if ((now - _stateSummaryAt).TotalSeconds < _cfg.LockCooldownSeconds) return;
+            _stateSummarySig = sig;
             _stateSummaryAt = now;
             List<string> parts = new List<string>();
             if (dis > 0) parts.Add(dis.ToString(CultureInfo.InvariantCulture) + " 个禁用");
+            if (auth > 0) parts.Add(auth.ToString(CultureInfo.InvariantCulture) + " 个鉴权受阻");
             if (pau > 0) parts.Add(pau.ToString(CultureInfo.InvariantCulture) + " 个暂停");
             if (cool > 0) parts.Add(cool.ToString(CultureInfo.InvariantCulture) + " 个冷却/降权");
             ShowBalloon("池里有 " + string.Join("、", parts.ToArray()) + "，注意下", CYellow, 6, 45);
@@ -1833,7 +1864,7 @@ namespace DshPet
                     sb.Append(now.ToString("yyyy-MM-dd HH:mm:ss")).Append(',')
                       .Append(ch.Event).Append(',')
                       .Append(Csv(ch.Uid)).Append(',')
-                      .Append(Csv(ch.Nickname)).Append(',')
+                      .Append(Csv(TextRepair.Display(ch.Nickname))).Append(',')
                       .Append(Csv(ch.Realm)).Append(',')
                       .Append(Csv(ch.FromLabel)).Append(',')
                       .Append(Csv(ch.ToLabel)).Append(',')
@@ -2126,6 +2157,7 @@ namespace DshPet
             if (a == CGreen.ToArgb()) return _skin.Good;
             if (a == CYellow.ToArgb()) return _skin.Warn;
             if (a == CBlue.ToArgb()) return _skin.Accent;
+            if (a == COrange.ToArgb()) return _skin.Bad;
             if (a == CText.ToArgb()) return _skin.Value;
             return c;
         }
@@ -2137,7 +2169,7 @@ namespace DshPet
             return _cfg.Theme + "|" + _w + "x" + _h + "|" + _shown.ToString("0") + "|" + _v1
                  + "|" + _l2 + "|" + _l3 + "|" + _r1 + "|" + _r3 + "|" + _low.ToString() + "|" + _alt
                  + "|" + _lockCount.ToString() + (_lockAll ? "A" : "a")
-                 + "|" + _hasAbnormal.ToString() + _derivedDisabled.ToString() + "/" + _derivedPaused.ToString() + "/" + _derivedCooling.ToString()
+                 + "|" + _hasAbnormal.ToString() + _derivedDisabled.ToString() + "/" + _derivedAuthBlocked.ToString() + "/" + _derivedPaused.ToString() + "/" + _derivedCooling.ToString()
                  + "|" + ElapsedText() + "|" + (flashing ? ((int)fl).ToString() : "-")
                  + "|" + (_snap == null ? "n" : (_snap.Ok ? "o" : "e"));
         }

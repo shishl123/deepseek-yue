@@ -11,7 +11,8 @@ namespace DshPet
         Breaker = 3,
         Degraded = 4,
         HardCredit = 5,
-        SoftRate = 6
+        SoftRate = 6,
+        AuthBlocked = 7
     }
 
     /// <summary>
@@ -68,6 +69,7 @@ namespace DshPet
                 case AccountKind.Degraded: return "degraded";
                 case AccountKind.HardCredit: return "hard_credit";
                 case AccountKind.SoftRate: return "soft_rate";
+                case AccountKind.AuthBlocked: return "auth_blocked";
                 default: return "available";
             }
         }
@@ -82,6 +84,7 @@ namespace DshPet
                 case AccountKind.Degraded: return "连败降权";
                 case AccountKind.HardCredit: return "积分冷却";
                 case AccountKind.SoftRate: return "限流冷却";
+                case AccountKind.AuthBlocked: return "鉴权受阻";
                 default: return "可用";
             }
         }
@@ -112,6 +115,14 @@ namespace DshPet
                 st.RawReason = a.DisabledReason.Length > 0 ? a.DisabledReason : a.Reason;
                 // 上游没给原因时保持为空：明细显示「—」，气泡用兜底文案「未给原因」
                 st.ReasonText = TranslateReason(st.RawReason);
+            }
+            else if (a.AuthBlocked)
+            {
+                // 工作台部署实例新增的账号级准入状态：不体现在 cooling/disabled，但已移出 healthy。
+                // 优先级：禁用 > 鉴权受阻 > 暂停选号 > 冷却类；暂停/禁用原因放 tooltip 分开写。
+                st.Kind = AccountKind.AuthBlocked;
+                st.RawReason = a.LastAuthError ?? "";
+                st.ReasonText = TranslateAuthError(TextRepair.Display(st.RawReason), a.AuthFailures);
             }
             else if (a.Paused)
             {
@@ -184,11 +195,44 @@ namespace DshPet
             return st;
         }
 
+        /// <summary>
+        /// 鉴权受阻（auth_blocked）的原因文案：输入是已做乱码修复的 last_auth_error。
+        /// 末尾追加「已失败 N 次」（auth_failures；N=0 不写）。
+        /// </summary>
+        public static string TranslateAuthError(string decoded, long failures)
+        {
+            string text;
+            if (string.IsNullOrEmpty(decoded) || decoded.Trim().Length == 0)
+            {
+                text = "鉴权受阻（上游未给原文）";
+            }
+            else
+            {
+                string t = decoded.Trim();
+                string low = t.ToLowerInvariant();
+                if (low.Contains("401") && (low.Contains("重验") || low.Contains("recheck") || low.Contains("balance")))
+                {
+                    bool gw = low.Contains("gateway html");
+                    text = "重验余额：上游401鉴权失败" + (gw ? "（gateway HTML）" : "") + "，需重新登录/刷新授权";
+                }
+                else if (low.Contains("401"))
+                {
+                    text = "上游鉴权失败(401)，需重新登录/刷新授权";
+                }
+                else
+                {
+                    text = t.Length > 48 ? t.Substring(0, 48) + "…" : t;
+                }
+            }
+            if (failures > 0) text += " · 已失败 " + failures.ToString(CultureInfo.InvariantCulture) + " 次";
+            return text;
+        }
+
         /// <summary>上游 reason 原文 → 一句人话。只在状态属于禁用/冷却时展示其结果。</summary>
         public static string TranslateReason(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "";
-            string t = raw.Trim();
+            string t = TextRepair.Display(raw).Trim();
             string low = t.ToLowerInvariant();
 
             if (low.Contains("refresh session dead") || (low.Contains("refresh token") && low.Contains("invalid")))
