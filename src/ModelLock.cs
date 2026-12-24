@@ -112,9 +112,10 @@ namespace DshPet
                 left = SecondsLeft(Until, now);
             else
                 left = SecondsLeft(Deadline, now);
-            if (left > 0) return "限流 · 剩 " + AccountState.Dur((int)left);
-            if (left < 0) return "限流 · 时间未知";
-            return "限流 · 待恢复";
+            string prefix = (Reason ?? "").IndexOf("6004", StringComparison.Ordinal) >= 0 ? "6004 限流" : "限流";
+            if (left > 0) return prefix + " · 剩 " + AccountState.Dur((int)left);
+            if (left < 0) return prefix + " · 时间未知";
+            return prefix + " · 待恢复";
         }
 
         /// <summary>tooltip 的长描述：原文原因 + 双时钟（网关最早重试 / 上游称恢复）。</summary>

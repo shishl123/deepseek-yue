@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.Text;
@@ -35,6 +36,11 @@ namespace DshPet
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             Controls.Add(root);
 
+            // 「限流模型 N」按 (域, 模型) 去重计数，不是锁了几个号
+            HashSet<string> lockedModels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ModelLock l in snap.Locks)
+                lockedModels.Add((l.Realm ?? "") + "|" + (l.Model ?? ""));
+
             Label head = new Label();
             head.Dock = DockStyle.Fill;
             head.TextAlign = ContentAlignment.MiddleLeft;
@@ -43,7 +49,7 @@ namespace DshPet
             head.Text = string.Format(
                 "余额合计 {0}    累计发放 {1}    健康 {2}/{3}    禁用 {4}    暂停 {5}    冷却/降权 {6}    限流模型 {7}    {8} 天内到期 {9}    更新于 {10:HH:mm:ss}",
                 N(snap.CreditsSum), N(snap.CreditsTotalSum), snap.Healthy, snap.Total,
-                snap.DerivedDisabled, snap.DerivedPaused, snap.DerivedCooling, snap.Locks.Count,
+                snap.DerivedDisabled, snap.DerivedPaused, snap.DerivedCooling, lockedModels.Count,
                 cfg.ExpiryWarnDays, N(snap.ExpiringRemain), snap.At);
             root.Controls.Add(head, 0, 0);
 
@@ -87,7 +93,7 @@ namespace DshPet
                 AccountState st = AccountState.Derive(a, now);
 
                 string stateText = st.ShortLabel;
-                string reasonText = st.ReasonText;
+                string reasonText = st.ReasonText.Length > 0 ? st.ReasonText : "—";
 
                 string locksText = "";
                 string locksTip = "";
@@ -151,12 +157,12 @@ namespace DshPet
                 switch (st.Kind)
                 {
                     case AccountKind.Disabled: color = Color.FromArgb(150, 60, 60); break;
-                    case AccountKind.Paused: color = Color.FromArgb(72, 96, 140); break;
+                    case AccountKind.Paused: color = Color.FromArgb(90, 110, 150); break;
                     case AccountKind.Breaker:
                     case AccountKind.Degraded:
                     case AccountKind.HardCredit:
                     case AccountKind.SoftRate:
-                        color = Color.FromArgb(168, 112, 18); break;
+                        color = Color.FromArgb(170, 130, 20); break;
                     default:
                         color = Color.FromArgb(190, 60, 60);
                         paint = !unlimited && a.Credits <= 0;

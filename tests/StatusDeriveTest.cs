@@ -52,7 +52,7 @@ internal static class StatusDeriveTest
         Expect(sn, now, "acc-disabled-11140", AccountKind.Disabled, "禁用", "上游风控限制(11140)");
         Expect(sn, now, "acc-disabled-manual", AccountKind.Disabled, "禁用", "人工禁用");
         Expect(sn, now, "acc-paused", AccountKind.Paused, "暂停选号", "暂停选号");
-        Expect(sn, now, "acc-hard-credit", AccountKind.HardCredit, "积分冷却 · 16时00分", "积分不足");
+        Expect(sn, now, "acc-hard-credit", AccountKind.HardCredit, "积分冷却 · 到 04:00", "积分不足");
         Expect(sn, now, "acc-soft-rate", AccountKind.SoftRate, "限流冷却 · 1时02分", "上游限流(429)");
         Expect(sn, now, "acc-waf", AccountKind.SoftRate, "限流冷却 · 30分00秒", "WAF 拦截(403)");
         Expect(sn, now, "acc-breaker", AccountKind.Breaker, "熔断 · 15分00秒", "连续失败 5 次熔断");
@@ -60,7 +60,7 @@ internal static class StatusDeriveTest
         Expect(sn, now, "acc-stale-available", AccountKind.Available, "可用", "");
         Expect(sn, now, "acc-model-unavailable", AccountKind.Available, "可用", "");
         Expect(sn, now, "acc-enterprise", AccountKind.Available, "可用", "");
-        Expect(sn, now, "acc-old-hard", AccountKind.HardCredit, "积分冷却 · 1时00分", "积分不足");
+        Expect(sn, now, "acc-old-hard", AccountKind.HardCredit, "积分冷却 · 到 13:00", "积分不足");
         Expect(sn, now, "acc-old-soft", AccountKind.SoftRate, "限流冷却 · 45分00秒", "上游限流(429)");
 
         // 残留 reason 必须被状态门控：可用账号既不显示原因，也不带 RawReason
@@ -94,7 +94,7 @@ internal static class StatusDeriveTest
         {
             string cell = rl.CellText(now);
             string detail = rl.DetailText(now);
-            Check("rate_limit cell", cell == "限流 · 剩 1时31分", cell);
+            Check("rate_limit cell", cell == "6004 限流 · 剩 1时31分", cell);
             Check("rate_limit dual clock detail", detail.Contains("网关最早重试：13:31") && detail.Contains("上游称恢复：18:59") && detail.Contains("剩 1时31分"),
                 detail.Replace("\n", " | "));
         }

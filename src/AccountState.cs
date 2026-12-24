@@ -42,11 +42,16 @@ namespace DshPet
 
         public string Key { get { return KeyOf(Kind); } }
 
-        /// <summary>"熔断 · 15分00秒"；禁用/暂停/可用不附加时间。</summary>
+        /// <summary>
+        /// "熔断 · 15分00秒" / "积分冷却 · 到 04:00"；禁用/暂停/可用不附加时间。
+        /// 积分冷却固定到次日 04:00 签到恢复，直接显示到点时刻比倒计时更好读。
+        /// </summary>
         public string ShortLabel
         {
             get
             {
+                if (Kind == AccountKind.HardCredit && Until != DateTime.MinValue)
+                    return Label + " · 到 " + Until.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture);
                 if (IsCoolingKind && RemainingSec > 0) return Label + " · " + Dur(RemainingSec);
                 if (IsCoolingKind) return Label + " · 即将结束";
                 return Label;
@@ -105,8 +110,8 @@ namespace DshPet
             {
                 st.Kind = AccountKind.Disabled;
                 st.RawReason = a.DisabledReason.Length > 0 ? a.DisabledReason : a.Reason;
+                // 上游没给原因时保持为空：明细显示「—」，气泡用兜底文案「未给原因」
                 st.ReasonText = TranslateReason(st.RawReason);
-                if (st.ReasonText.Length == 0) st.ReasonText = "未给原因";
             }
             else if (a.Paused)
             {
