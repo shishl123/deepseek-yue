@@ -1181,8 +1181,10 @@ namespace DshPet
 
             if (_snap.ExpiringRemain > 0 && (now - _expiryWarnAt).TotalMinutes > 60)
             {
-                _expiryWarnAt = now;
-                ShowBalloon(_cfg.ExpiryWarnDays.ToString() + " 天内到期的额度 " + Num(_snap.ExpiringRemain) + "，别浪费呀", CYellow, 6);
+                // 优先级 46：高于池异常汇总(45)，低于单号状态事件(50+)；
+                // 只有真正被气泡层接受才写冷却时间，避免被更高优先级吞掉后静默 60 分钟。
+                if (ShowBalloon(_cfg.ExpiryWarnDays.ToString() + " 天内到期的额度 " + Num(_snap.ExpiringRemain) + "，别浪费呀", CYellow, 6, 46))
+                    _expiryWarnAt = now;
             }
         }
 
@@ -1266,11 +1268,22 @@ namespace DshPet
             _derivedCooling = _snap.DerivedCooling;
             _derivedAvailable = _snap.DerivedAvailable;
             _hasAbnormal = (_derivedDisabled + _derivedAuthBlocked + _derivedPaused + _derivedCooling) > 0;
+            _r3 = "健康 " + _snap.Healthy.ToString() + "/" + _snap.Total.ToString();
+            _bar = _snap.Total > 0 ? (double)_snap.Healthy / _snap.Total : 0;
+            _low = main <= _cfg.LowBalanceWarn;
 
+            // 第三行同时容纳：Lock（最高）、派生异常计数、到期提醒（不再被异常计数挤掉）
+            string expShort = _snap.ExpiringRemain > 0 ? "到期 " + Num(_snap.ExpiringRemain) : "";
             if (_cfg.LockShowInHud && _lockCount > 0)
             {
                 ModelLock e = _snap.EarliestLock();
-                _l3 = "锁 " + _lockCount.ToString() + " · " + (e == null ? "未定" : e.UntilText() + " 解");
+                string lockText = "锁 " + _lockCount.ToString() + " · " + (e == null ? "未定" : e.UntilText() + " 解");
+                _l3 = lockText;
+                if (expShort.Length > 0)
+                {
+                    string withExp = lockText + " · " + expShort;
+                    if (HudTextFits(withExp)) _l3 = withExp;
+                }
             }
             else if (_hasAbnormal)
             {
@@ -1280,16 +1293,39 @@ namespace DshPet
                 if (_derivedAuthBlocked > 0) parts.Add("阻 " + _derivedAuthBlocked.ToString());
                 if (_derivedPaused > 0) parts.Add("停 " + _derivedPaused.ToString());
                 if (_derivedCooling > 0) parts.Add("冷 " + _derivedCooling.ToString());
-                _l3 = string.Join(" · ", parts.ToArray());
+                string core = string.Join(" · ", parts.ToArray());
+                if (expShort.Length > 0)
+                {
+                    string cand = core + " · " + expShort;
+                    if (!HudTextFits(cand))
+                        cand = core.Replace(" · ", "·").Replace(" ", "") + "·" + expShort.Replace(" ", "");
+                    _l3 = cand;
+                }
+                else
+                {
+                    _l3 = core;
+                }
             }
             else if (_snap.ExpiringRemain > 0)
+            {
                 _l3 = _cfg.ExpiryWarnDays.ToString() + "天到期 " + Num(_snap.ExpiringRemain);
+            }
             else
+            {
                 _l3 = _cfg.ExpiryWarnDays.ToString() + "天内无到期";
+            }
+        }
 
-            _r3 = "健康 " + _snap.Healthy.ToString() + "/" + _snap.Total.ToString();
-            _bar = _snap.Total > 0 ? (double)_snap.Healthy / _snap.Total : 0;
-            _low = main <= _cfg.LowBalanceWarn;
+        /// <summary>第三行左侧文本是否会与右侧「健康 h/t」重叠（HUD 宽度有限）。</summary>
+        bool HudTextFits(string text)
+        {
+            if (_fLine == null || _fSmall == null) return true;
+            float d = (float)(_dpi * _cfg.Zoom);
+            int pad = (int)Math.Round(4 * d);
+            int inner = _w - pad * 2 - (int)Math.Round(13 * d) * 2;
+            int rightW = TextRenderer.MeasureText(_r3 ?? "", _fSmall).Width;
+            int leftW = TextRenderer.MeasureText(text ?? "", _fLine).Width;
+            return leftW + rightW + (int)Math.Round(8 * d) <= inner;
         }
 
         string ElapsedText()
@@ -1330,21 +1366,22 @@ namespace DshPet
             _floaters.Add(f);
         }
 
-        void ShowBalloon(string text, Color color, double seconds)
+        bool ShowBalloon(string text, Color color, double seconds)
         {
-            ShowBalloon(text, color, seconds, 20);
+            return ShowBalloon(text, color, seconds, 20);
         }
 
-        /// <summary>prio 越大越重要；高优先级气泡未过期时，低优先级直接丢弃。</summary>
-        void ShowBalloon(string text, Color color, double seconds, int prio)
+        /// <summary>prio 越大越重要；高优先级气泡未过期时，低优先级直接丢弃。返回是否真的显示。</summary>
+        bool ShowBalloon(string text, Color color, double seconds, int prio)
         {
-            if (string.IsNullOrEmpty(text)) return;
-            if (DateTime.Now < _balloonUntil && prio < _balloonPrio) return;
+            if (string.IsNullOrEmpty(text)) return false;
+            if (DateTime.Now < _balloonUntil && prio < _balloonPrio) return false;
             _balloon = text;
             _balloonColor = color;
             _balloonUntil = DateTime.Now.AddSeconds(seconds);
             _balloonAt = DateTime.Now;
             _balloonPrio = prio;
+            return true;
         }
 
         void Log(DateTime now, Snapshot s, long delta, string note)

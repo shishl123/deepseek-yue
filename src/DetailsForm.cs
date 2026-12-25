@@ -106,11 +106,15 @@ namespace DshPet
                 }
 
                 string expiry = "";
+                DateTime earliestAt = DateTime.MinValue;
                 try
                 {
                     DateTime dt;
                     if (DateTime.TryParse(a.EarliestExpiry, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt) && dt.Year > 2000)
+                    {
+                        earliestAt = dt;
                         expiry = dt.ToString("MM-dd HH:mm");
+                    }
                 }
                 catch { }
 
@@ -148,6 +152,21 @@ namespace DshPet
                 row.Cells["lastErr"].ToolTipText = "最近业务失败：" + FmtFull(a.LastErr)
                     + "\n最近鉴权失败：" + FmtFull(a.LastAuthFailAt)
                     + "\n最近鉴权成功：" + FmtFull(a.LastAuthOkAt);
+                // 「该批剩余」只是最早一批；窗口内合计看 credits_expiring（如 153****9819：161 vs 702）
+                StringBuilder expTip = new StringBuilder();
+                if (earliestAt != DateTime.MinValue)
+                    expTip.Append("最早一批：").Append(FmtFull(earliestAt)).Append("，剩余 ").Append(N(a.EarliestRemaining));
+                if (!unlimited && a.CreditsExpiring > 0)
+                {
+                    if (expTip.Length > 0) expTip.Append('\n');
+                    expTip.Append(cfg.ExpiryWarnDays.ToString(CultureInfo.InvariantCulture))
+                          .Append(" 天内到期合计：").Append(N(a.CreditsExpiring)).Append("（credits_expiring）");
+                }
+                if (expTip.Length > 0)
+                {
+                    row.Cells["earliest"].ToolTipText = expTip.ToString();
+                    row.Cells["remain"].ToolTipText = expTip.ToString();
+                }
                 if (st.IsAbnormal)
                 {
                     string tip = BuildReasonTip(a, st);

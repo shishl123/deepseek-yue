@@ -7,7 +7,7 @@ using DshPet;
 
 // 控制台自测：
 //   csc /target:exe /out:StatusDeriveTest.exe /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll tests\StatusDeriveTest.cs src\Json.cs src\ModelLock.cs src\TextRepair.cs src\AccountState.cs src\StatusClient.cs
-// 用法：StatusDeriveTest.exe [fixtures\status-mixed.json]   （status-mixed 固定 2026-12-24 12:00；同时自动加载同目录 status-authblocked.json，固定 2026-12-24 22:00）
+// 用法：StatusDeriveTest.exe [fixtures\status-mixed.json]   （status-mixed 固定 2026-12-24 12:00；同时自动加载同目录 status-authblocked.json(2026-12-24 22:00) 与 status-expiring.json(2026-12-25 12:00)）
 internal static class StatusDeriveTest
 {
     static int _fail;
@@ -192,6 +192,7 @@ internal static class StatusDeriveTest
             Check("auth fixture root healthy=3 total=6 matches derived available", asn.Healthy == 3 && asn.Total == 6 && asn.Healthy == asn.DerivedAvailable, asn.Healthy + "/" + asn.Total);
             Check("auth fixture credits sum/total = 6102/9340", asn.CreditsSum == 6102 && asn.CreditsTotalSum == 9340, asn.CreditsSum + "/" + asn.CreditsTotalSum);
             Check("auth fixture available credits = 2226 (3 accounts)", asn.CreditsAvailable == 2226 && asn.AccountsAvailable == 3, asn.CreditsAvailable + " / " + asn.AccountsAvailable);
+            Check("auth fixture fallback expiring = 237 (mozart, no buckets)", asn.ExpiringRemain == 237 && asn.ExpiringCount == 1, asn.ExpiringRemain + " / " + asn.ExpiringCount);
 
             AccountInfo moz = Find(asn, "acc-auth-mozart");
             if (moz == null) { Check("acc-auth-mozart exists", false, "missing"); }
@@ -227,6 +228,46 @@ internal static class StatusDeriveTest
         else
         {
             Check("fixtures/status-authblocked.json exists", false, authPath);
+        }
+
+        // ---------- 到期提醒：真实 /status 无 credits_expiry_buckets，回退 credits_expiring / earliest ----------
+        string expPath = Path.Combine(dir, "status-expiring.json");
+        if (File.Exists(expPath))
+        {
+            DateTime enow = new DateTime(2026, 12, 25, 12, 0, 0, DateTimeKind.Local);
+            string expRaw = File.ReadAllText(expPath, Encoding.UTF8);
+            Snapshot es = Snapshot.Parse(expRaw, 7, enow);
+            Check("expiring fixture accounts=8, sums 9956/14581, available 6887",
+                es.Accounts.Count == 8 && es.CreditsSum == 9956 && es.CreditsTotalSum == 14581 && es.CreditsAvailable == 6887,
+                es.Accounts.Count + " / " + es.CreditsSum + " / " + es.CreditsTotalSum + " / " + es.CreditsAvailable);
+            Check("expiring 7d fallback = 1142 / 5 accounts",
+                es.ExpiringRemain == 1142 && es.ExpiringCount == 5, es.ExpiringRemain + " / " + es.ExpiringCount);
+            Check("expiring includes auth_blocked frozen 237, paused 5, boundary 50; excludes enterprise/far/stale",
+                es.ExpiringRemain == 702 + 148 + 237 + 5 + 50, "" + es.ExpiringRemain);
+
+            Snapshot e3 = Snapshot.Parse(expRaw, 3, enow);
+            Check("expiring 3d fallback = earliest batch lower bound 416 / 3",
+                e3.ExpiringRemain == 416 && e3.ExpiringCount == 3, e3.ExpiringRemain + " / " + e3.ExpiringCount);
+            Snapshot e14 = Snapshot.Parse(expRaw, 14, enow);
+            Check("expiring 14d fallback = 1219 + far earliest 1127 = 2346 / 7",
+                e14.ExpiringRemain == 2346 && e14.ExpiringCount == 7, e14.ExpiringRemain + " / " + e14.ExpiringCount);
+
+            // buckets 优先：任一账号带 credits_expiry_buckets[] 就只按 buckets 累加，不再用 credits_expiring
+            string bucketJson = "{\"total\":2,\"healthy\":2,\"accounts\":["
+                + "{\"uid\":\"b1\",\"nickname\":\"b1\",\"credits\":100,\"credits_total\":100,\"credits_expiring\":90,"
+                + "\"credits_earliest_expiry\":\"2026-12-26T00:00:00+08:00\",\"credits_earliest_remaining\":90,"
+                + "\"credits_expiry_buckets\":[{\"expires_at\":\"2026-12-26T00:00:00+08:00\",\"remain\":30},{\"expires_at\":\"2027-01-20T00:00:00+08:00\",\"remain\":40}]},"
+                + "{\"uid\":\"b2\",\"nickname\":\"b2\",\"credits\":200,\"credits_total\":200,\"credits_expiring\":150,"
+                + "\"credits_earliest_expiry\":\"2026-12-27T00:00:00+08:00\",\"credits_earliest_remaining\":150}"
+                + "]}";
+            Snapshot bs = Snapshot.Parse(bucketJson, 7, enow);
+            Check("buckets path takes precedence over credits_expiring", bs.ExpiringRemain == 30 && bs.ExpiringCount == 1, bs.ExpiringRemain + " / " + bs.ExpiringCount);
+            Snapshot bsEmpty = Snapshot.Parse("{\"total\":1,\"healthy\":1,\"accounts\":[{\"uid\":\"e\",\"nickname\":\"e\",\"credits\":100,\"credits_total\":100,\"credits_expiring\":90,\"credits_expiry_buckets\":[]}]}", 7, enow);
+            Check("empty buckets[] present still uses buckets口径 (0, ignores credits_expiring)", bsEmpty.ExpiringRemain == 0 && bsEmpty.ExpiringCount == 0, bsEmpty.ExpiringRemain.ToString());
+        }
+        else
+        {
+            Check("fixtures/status-expiring.json exists", false, expPath);
         }
 
         // ---------- 老夹具仍可解析 ----------

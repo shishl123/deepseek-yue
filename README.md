@@ -19,7 +19,9 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 | --- | --- | --- |
 | `accounts[].credits` | 该账号当前可用积分 | 「余额」主数字（`countMode=available` 只合计可用号；`all` 为全部号） |
 | `accounts[].credits_total` | 累计发放积分 | 明细「累计积分」；用于区分真实消耗与积分校正（见文末「积分口径」） |
-| `accounts[].credits_expiry_buckets[]` | 各批积分的到期时间与剩余 | N 天内到期提醒、明细「最早到期」「该批剩余」 |
+| `accounts[].credits_expiring` | 服务端窗口内即将过期的可用积分小计（`expiring_soon` 默认 168h = 7 天） | N 天内到期提醒的主数据源（线上 `/status` 实际返回字段） |
+| `accounts[].credits_earliest_expiry` / `credits_earliest_remaining` | 全部未来批次中最早一批的到期时刻与剩余 | 明细「最早到期」「该批剩余」；无 buckets 时用于非 7 天窗口的保守回落 |
+| `accounts[].credits_expiry_buckets[]` | 各批积分的到期时间与剩余（可选；线上部署实例未返回） | 若任一账号带该字段，则 N 天内到期按 buckets 精确逐批汇总，优先于 `credits_expiring` |
 | `accounts[].cooling` / `disabled` / `disabled_reason` | 冷却 / 禁用及原因（如 11140 上游限制） | 「健康 n/m」、冷却/禁用气泡、明细状态列与禁用原因 |
 | `accounts[].auth_blocked` / `auth_failures` / `last_auth_error` | 账号级鉴权准入：被移出 healthy（如重验余额时上游 401 鉴权失败）；老实例无此字段 | 新状态「鉴权受阻」、橙红气泡、明细原因与鉴权失败次数、计入异常汇总、不计入可用积分 |
 | `accounts[].last_auth_fail_at` / `last_auth_ok_at` | 最近鉴权失败 / 成功时刻 | 明细「最近异常」取业务 `last_err` 与鉴权失败中较新者；状态 tooltip 列两者 |
@@ -50,7 +52,7 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 - **实时积分**：每 30 秒拉一次 WorkBuddy2API `/status`，主数字显示**可用账号**积分合计，右上角同时显示**全部账号**积分合计（禁用/冷却号单独排除，见文末「积分口径」）
 - **消耗提示**：与上一轮比较，积分掉 N 就弹 `-N` 粉字 + 宠物抖动 + 换"吃饱了"表情 + 漫画气泡台词 + 提示音 + 记日志
 - **补充提示**：积分涨了显示 `+N` + 唱歌表情
-- **到期提醒**：`credits_expiry_buckets` 里 N 天内到期的积分合计，超阈值提醒
+- **到期提醒**：优先按 `credits_expiry_buckets` 逐批汇总；线上无 buckets 时回退账号级 `credits_expiring`（7 天窗口精确，含暂停/鉴权受阻等全部有限账号，企业版不限不计）。到期气泡、HUD 第三行、明细表头与 `balance-*.csv` 的 `expiring` 列同源；HUD 有异常计数时合并显示 `阻 1 · 停 2 · 到期 3,218`，气泡优先级 46 高于池汇总且只在实际显示后才进入 60 分钟冷却
 - **账号状态同步**：按 WorkBuddy2API 同一口径显示每个号 `可用 / 禁用 / 鉴权受阻 / 暂停选号 / 熔断 / 连败降权 / 积分冷却 / 限流冷却`，并给出禁用/异常原因（会话失效 12153、风控 11140、人工禁用、重验余额 401 鉴权失败、积分不足、429 限流、WAF 403 等）；状态变化才提醒；上游 UTF-8→Latin-1 乱码在展示层修复、原文保留（见「账号状态与禁用/异常原因」）
 - **池健康**：`healthy / total` 原样显示；异常汇总按派生状态（禁用 / 鉴权受阻 / 暂停 / 冷却降权）分别计数，不再把暂停算禁用、把降权算冷却、把鉴权受阻算可用；可用积分与可用账号数排除鉴权受阻号
 - **模型级限流**：`rate_limit`（6004）与 `model_unavailable`（11102）分开提示；整池 `locked` 与 `starved` 区分，不把「没号服务」误报成模型锁死（见「模型级限流提醒」）
@@ -113,7 +115,7 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 | `showHud` | 是否显示余额面板 |
 | `sound` / `clickBanter` | 提示音 / 单击是否说话 |
 | `lowBalanceWarn` | 低余额告警阈值 |
-| `expiryWarnDays` | 临期提醒天数 |
+| `expiryWarnDays` | 临期提醒天数，默认 7（与服务端 `expiring_soon=168h` 对齐，此时无 buckets 也精确）。`<7` 时无 buckets 仅按最早一批金额（下界）；`>7` 时 7 天内用 `credits_expiring`，更远只加已知最早一批（下界）；有 `credits_expiry_buckets` 时按本值精确逐批过滤 |
 | `theme` | `soft` / `night` / `minimal` |
 | `countMode` | `available`（主数字=可用号）/ `all`（主数字=全部号），另一个数字始终显示在右上角 |
 | `lockWarn` | 模型级限流提醒总开关，默认 `true`，右键「限流提醒」同款 |
@@ -138,9 +140,10 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
     {
       "uid": "…", "nickname": "…",
       "credits": 2708, "credits_total": 2709,
+      "credits_expiring": 702,
       "credits_earliest_expiry": "2026-11-25T13:26:07+08:00",
-      "credits_earliest_remaining": 1600,
-      "credits_expiry_buckets": [{ "date": "2026-11-25", "expires_at": "…", "remain": 1600 }],
+      "credits_earliest_remaining": 161,
+      "credits_expiry_buckets": [{ "date": "2026-11-25", "expires_at": "…", "remain": 161 }],
       "cooling": false, "disabled": false, "paused": false,
       "cool_kind": "soft_rate", "cool_remaining_sec": 0, "until": "0001-01-01T00:00:00Z",
       "reason": "", "disabled_reason": "",
@@ -165,6 +168,8 @@ WorkBuddy2API（`workbuddy2api-panel`）把一组 WorkBuddy 账号做成账号�
 ```
 
 `rate_limited_models` / `model_locks`、`paused`、`cool_kind`、`cool_remaining_sec`、`breaker_*`、`degrade_*` 都是**可选键**：老实例缺字段时按旧口径回落（开启中无 `cool_kind` 时从 `reason` 关键词判断 `hard_credit`/`soft_rate`，熔断用 `breaker_until` 现算），不会报错；企业版 `credits_total = -1` 表示不限量。
+
+`credits_expiry_buckets` 是**可选键**：线上部署版 `/status`（及 `/panel/api/overview`）实际不返回该字段（为 `null`/缺省），只返回 `credits_expiring` / `credits_earliest_expiry` / `credits_earliest_remaining`。桌宠到期汇总双路径：任一账号带 `credits_expiry_buckets[]`（哪怕是空数组）就只按 buckets 口径；否则回退 `credits_expiring`（`expiryWarnDays=7` 时精确等于服务端 7 天窗口内到期合计，含全部有限账号，企业版不限跳过）。`credits_earliest_remaining` 只是最早一批金额，不等于窗口内合计——例如 `153****9819` 最早一批 161，7 天内实际合计 702，明细「该批剩余」tooltip 会同时列出两者。
 
 ## 账号状态与禁用/异常原因（对齐 WorkBuddy2API）
 
@@ -263,6 +268,9 @@ DeepSeekPet.exe --fixture fixtures\status-mixed.json
 :: 鉴权受阻（auth_blocked）+ 乱码修复：莫扎特 401 鉴权失败、禁用+鉴权、暂停+鉴权、auth_blocked=false 历史忽略、老字段缺失兼容
 DeepSeekPet.exe --fixture fixtures\status-authblocked.json
 
+:: 到期提醒（真实 /status 无 buckets，回退 credits_expiring）：多批快到期、最早一批≠窗口合计、暂停/鉴权受阻也计、企业版/远期/窗口外排除
+DeepSeekPet.exe --fixture fixtures\status-expiring.json
+
 :: 1 个（或 2 个）号被限流在 deepseek-v4.1-flash
 DeepSeekPet.exe --fixture fixtures\status-locked.json
 
@@ -273,7 +281,7 @@ DeepSeekPet.exe --fixture fixtures\status-locked.json --demo-lock
 DeepSeekPet.exe --fixture fixtures\status-full.json
 ```
 
-也可以直接双击 `离线演练.bat`。演练前先退出正在跑的桌宠（全局互斥量，同时只能一个实例）；把 `pollSeconds` 调成 5 更容易看到事件切换。`status-mixed.json` 的时间锚点是 `2026-12-24 12:00 +08:00`，过期后冷却类会自动回落为「可用」；`status-authblocked.json` 的锚点是 `2026-12-24 22:00 +08:00`；`tests/StatusDeriveTest.cs` 分别固定用这两个时刻断言。`status-authblocked.json` 的昵称与 401 错误文案故意保存为上游实际返回的 UTF-8→Latin-1 乱码形态，用来验证展示层修复。
+也可以直接双击 `离线演练.bat`。演练前先退出正在跑的桌宠（全局互斥量，同时只能一个实例）；把 `pollSeconds` 调成 5 更容易看到事件切换。`status-mixed.json` 的时间锚点是 `2026-12-24 12:00 +08:00`，过期后冷却类会自动回落为「可用」；`status-authblocked.json` 的锚点是 `2026-12-24 22:00 +08:00`；`status-expiring.json` 的锚点是 `2026-12-25 12:00 +08:00`（其边界账号 `2027-01-01 12:00` 正好卡在 7 天整，按实时时钟回放时会因超过 deadline 而不计入，属预期；单测按固定锚点断言 1,142）；`tests/StatusDeriveTest.cs` 分别固定用这些时刻断言。`status-authblocked.json` 的昵称与 401 错误文案故意保存为上游实际返回的 UTF-8→Latin-1 乱码形态，用来验证展示层修复。
 
 
 ## 交互
@@ -324,7 +332,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 │  ├─ whale/                正/侧/背面大图
 │  ├─ sfx/                  提示音
 │  └─ icon.ico, icon.png
-├─ fixtures/                离线演练快照：status-mixed / status-authblocked / status-locked / status-clear / status-full
+├─ fixtures/                离线演练快照：status-mixed / status-authblocked / status-expiring / status-locked / status-clear / status-full
 ├─ tests/                   DayLedgerTest.cs、StatusDeriveTest.cs + 样例日志（自测用）
 ├─ build.ps1
 ├─ 启动桌宠.vbs  调试启动.bat  离线演练.bat
@@ -342,6 +350,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - **绘制**：GDI+ 合成 → 20 fps 重绘；文字 `AntiAlias`，气泡/飘字带描边
 - **状态口径**：`AccountState.Derive` 一处派生（含新增 `auth_blocked` 准入与 `TextRepair` 展示修复），明细/气泡/HUD/日志共用；`Snapshot.Parse(json, days, now)` 可注入时间，单测用固定时钟
 - **鉴权受阻**：`auth_blocked` 只信上游布尔值；`auth_failures`/`last_auth_fail_at` 周期刷新不进差集（不重复弹泡/刷状态行），只刷新原因次数与「最近异常」；`auth_blocked=false` 时历史鉴权字段不判异常
+- **到期汇总双路径**：`StatusClient.Parse` 见任一账号带 `credits_expiry_buckets[]` 就逐批精确过滤；否则回退 `credits_expiring`（7 天精确）/ `credits_earliest_remaining`（非 7 天下界），企业版不限跳过。`Snapshot.ExpiringRemain` 一处计算，HUD/气泡/明细表头/`balance-*.csv` 的 `expiring` 共用；HUD 第三行不再二选一，Lock 行宽度够时追加、异常行合并 `· 到期 X`（太宽自动去空格压缩）；`ShowBalloon` 返回 bool，到期气泡 prio 46 且被更高优先级拒绝时不消耗 60 分钟冷却
 - **日志兼容**：`balance-*.csv` 表头探测旧列；`states-*.csv` / `locks-*.csv` 独立文件，只追加不改旧数据
 
 ## 素材与许可
@@ -379,7 +388,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 校正行（如 2026-12-18 23:13:57 的 `849 consume`）重启后也会被跳过，历史 CSV 不用改。
 自测：`tests\DayLedgerTest.cs`（`csc /target:exe tests\DayLedgerTest.cs src\DayLedger.cs`）。
 
-状态口径自测：`tests\StatusDeriveTest.cs`（固定时钟 2026-12-24 12:00 / 22:00，覆盖 8 种状态含鉴权受阻、优先级、老实例回落、双时钟、11102、企业版、残留 reason 门控、`auth_failures` 自增不改变状态、乱码修复、可用积分排除鉴权受阻号）：
+状态口径自测：`tests\StatusDeriveTest.cs`（固定时钟 2026-12-24 12:00 / 22:00 / 2026-12-25 12:00，覆盖 8 种状态含鉴权受阻、优先级、老实例回落、双时钟、11102、企业版、残留 reason 门控、`auth_failures` 自增不改变状态、乱码修复、可用积分排除鉴权受阻号；到期汇总覆盖 7 天精确 1142、3 天下界 416、14 天下界 2346、企业版/远期/窗口外排除、buckets 优先含空数组，共 77 项断言）：
 
 ```powershell
 csc /target:exe /out:tests\StatusDeriveTest.exe /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll `

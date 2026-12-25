@@ -251,8 +251,15 @@ namespace DshPet
             int availCount = 0;
             int unlimitedCount = 0;
             int derivedDisabled = 0, derivedAuthBlocked = 0, derivedPaused = 0, derivedCooling = 0, derivedAvailable = 0;
-            long expiring = 0;
-            int expiringCount = 0;
+            // 到期汇总双路径：
+            // 1) 任一账号带 credits_expiry_buckets[] → 按本地 expiryWarnDays 精确逐批过滤；
+            // 2) 线上部署版不返回 buckets，但有 credits_expiring（服务端窗口内即将过期，
+            //    默认 168h）/ credits_earliest_expiry / credits_earliest_remaining → 回退聚合。
+            long bucketExpiring = 0;
+            int bucketExpiringCount = 0;
+            bool sawBucketsField = false;
+            long fallbackExpiring = 0;
+            int fallbackExpiringCount = 0;
             string earliest = "";
             long earliestRemain = 0;
             DateTime earliestDt = DateTime.MaxValue;
@@ -383,6 +390,8 @@ namespace DshPet
                     List<object> buckets = Json.Arr(Json.Get(d, "credits_expiry_buckets"));
                     if (buckets != null)
                     {
+                        // 字段存在（哪怕是空数组）就认定该实例走 buckets 口径，不再用 credits_expiring 兜底
+                        sawBucketsField = true;
                         foreach (object b in buckets)
                         {
                             Dictionary<string, object> bd = Json.Obj(b);
@@ -392,8 +401,49 @@ namespace DshPet
                             if (bt == DateTime.MinValue) continue;
                             if (bt <= limit && bt >= now.AddDays(-1))
                             {
-                                expiring += remain;
-                                if (remain > 0) expiringCount++;
+                                bucketExpiring += remain;
+                                if (remain > 0) bucketExpiringCount++;
+                            }
+                        }
+                    }
+
+                    // 回退聚合（真实 /status 形态）。企业版不限量没有到期概念，跳过。
+                    if (!unlimited)
+                    {
+                        long ce = a.CreditsExpiring;
+                        bool hasEarliest = ap != DateTime.MinValue;
+                        int warnDays = expiryWarnDays;
+                        if (warnDays == 7)
+                        {
+                            // 与服务端 expiring_soon 默认 168h 对齐：credits_expiring 即 7 天窗口精确值
+                            if (ce > 0 && (!hasEarliest || ap <= limit))
+                            {
+                                fallbackExpiring += ce;
+                                fallbackExpiringCount++;
+                            }
+                        }
+                        else if (warnDays < 7)
+                        {
+                            // 没有 buckets 时无法按更短窗口拆批：只计最早一批（保守下界）
+                            if (hasEarliest && ap <= limit && a.EarliestRemaining > 0)
+                            {
+                                fallbackExpiring += a.EarliestRemaining;
+                                fallbackExpiringCount++;
+                            }
+                        }
+                        else
+                        {
+                            // 窗口 > 7 天：7 天内的 credits_expiring 仍计；
+                            // 更远但落在本地窗口内的账号只加已知最早一批（下界）
+                            if (ce > 0)
+                            {
+                                fallbackExpiring += ce;
+                                fallbackExpiringCount++;
+                            }
+                            else if (hasEarliest && ap <= limit && a.EarliestRemaining > 0)
+                            {
+                                fallbackExpiring += a.EarliestRemaining;
+                                fallbackExpiringCount++;
                             }
                         }
                     }
@@ -427,8 +477,16 @@ namespace DshPet
             snap.CreditsAvailable = avail;
             snap.AccountsAvailable = availCount;
             snap.TokensSum = tokens;
-            snap.ExpiringRemain = expiring;
-            snap.ExpiringCount = expiringCount;
+            if (sawBucketsField)
+            {
+                snap.ExpiringRemain = bucketExpiring;
+                snap.ExpiringCount = bucketExpiringCount;
+            }
+            else
+            {
+                snap.ExpiringRemain = fallbackExpiring;
+                snap.ExpiringCount = fallbackExpiringCount;
+            }
             snap.EarliestExpiry = earliest;
             snap.EarliestRemaining = earliestRemain;
             snap.Ok = true;
