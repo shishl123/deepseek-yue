@@ -5,7 +5,7 @@
 > **本桌宠适配的是 [WorkBuddy2API](https://github.com/linguo2625469/workbuddy2api-panel) 的积分体系。**
 > 它不读取 DeepSeek 官方账单，也不查询任何 DeepSeek 账户余额；「余额」二字只是界面上的俗称，所有数字都来自 WorkBuddy2API 实例的状态接口（账号池的 `credits` 积分账本）。
 
-单文件 exe，.NET Framework 4.8，无需 Python / Electron / 运行库。
+单文件 exe，.NET Framework 4.8，无需 Python / Electron / 运行库。当前版本 **v1.1.0**，完整更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
   <img src="docs/preview.png" width="380" alt="桌宠预览">
@@ -338,6 +338,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ├─ 启动桌宠.vbs  调试启动.bat  离线演练.bat
 ├─ 安装开机自启.vbs  卸载开机自启.vbs
 ├─ LICENSE
+├─ CHANGELOG.md             版本更新记录（当前 v1.1.0）
 └─ docs/                    截图
 ```
 
